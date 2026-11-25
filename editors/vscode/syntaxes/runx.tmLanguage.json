@@ -7,6 +7,7 @@
     { "include": "#init" },
     { "include": "#run-target" },
     { "include": "#directive" },
+    { "include": "#global-declaration" },
     { "include": "#function-declaration" },
     { "include": "#statement" }
   ],
@@ -37,9 +38,17 @@
         "1": { "name": "keyword.control.directive.runx" }
       }
     },
+    "global-declaration": {
+      "comment": "An unindented `type name = …` is a module-level (global) variable; the extension's semantic tokens refine this.",
+      "match": "^(int|bool|string)\\s+([\\p{L}_][\\p{L}\\p{N}_]*)\\s*(?==(?!=))",
+      "captures": {
+        "1": { "name": "storage.type.runx" },
+        "2": { "name": "variable.other.global.declaration.runx" }
+      }
+    },
     "function-declaration": {
-      "comment": "name(params) -> type {   or   name -> type {   or   name {",
-      "begin": "^\\s*(?!return\\b)([\\p{L}_][\\p{L}\\p{N}_]*)\\s*(?=(?:\\([^)]*\\))?\\s*(?:->\\s*[\\p{L}_][\\p{L}\\p{N}_]*)?\\s*\\{)",
+      "comment": "name(params) -> type {   or   name -> type {   or   name {   (never a keyword such as `if`, `else`, `while`, `for`)",
+      "begin": "^\\s*(?!(?:return|if|else|while|for|in|break|continue|true|false)\\b)([\\p{L}_][\\p{L}\\p{N}_]*)\\s*(?=(?:\\([^)]*\\))?\\s*(?:->\\s*[\\p{L}_][\\p{L}\\p{N}_]*)?\\s*\\{)",
       "beginCaptures": {
         "1": { "name": "entity.name.function.declaration.runx" }
       },
@@ -49,7 +58,7 @@
       },
       "patterns": [
         {
-          "match": "\\b(int|string)\\s+([\\p{L}_][\\p{L}\\p{N}_]*)",
+          "match": "\\b(int|bool|string)\\s+([\\p{L}_][\\p{L}\\p{N}_]*)",
           "captures": {
             "1": { "name": "storage.type.runx" },
             "2": { "name": "variable.parameter.runx" }
@@ -70,7 +79,20 @@
         { "include": "#comment" },
         { "include": "#string" },
         { "match": "\\breturn\\b", "name": "keyword.control.return.runx" },
+        {
+          "match": "\\b(for)\\s+([\\p{L}_][\\p{L}\\p{N}_]*)\\s+(in)\\b",
+          "captures": {
+            "1": { "name": "keyword.control.loop.runx" },
+            "2": { "name": "variable.other.loop.runx" },
+            "3": { "name": "keyword.control.loop.runx" }
+          }
+        },
+        { "match": "\\b(if|else)\\b", "name": "keyword.control.conditional.runx" },
+        { "match": "\\b(while|for|in)\\b", "name": "keyword.control.loop.runx" },
+        { "match": "\\b(break|continue)\\b", "name": "keyword.control.flow.runx" },
+        { "match": "\\b(true|false)\\b", "name": "constant.language.boolean.runx" },
         { "match": "->", "name": "keyword.operator.arrow.runx" },
+        { "match": "\\.\\.=?", "name": "keyword.operator.range.runx" },
         {
           "match": "\\b(io|string|shell)(\\.)([\\p{L}_][\\p{L}\\p{N}_]*)",
           "captures": {
@@ -81,16 +103,19 @@
         },
         { "match": "\\bshell(?=\\s*\\()", "name": "support.function.builtin.shell.runx" },
         {
-          "match": "\\b(int|string)\\s+([\\p{L}_][\\p{L}\\p{N}_]*)\\s*(?==)",
+          "match": "\\b(int|bool|string)\\s+([\\p{L}_][\\p{L}\\p{N}_]*)\\s*(?==(?!=))",
           "captures": {
             "1": { "name": "storage.type.runx" },
             "2": { "name": "variable.other.declaration.runx" }
           }
         },
-        { "match": "\\b(int|string)\\b", "name": "storage.type.runx" },
+        { "match": "\\b(int|bool|string)\\b", "name": "storage.type.runx" },
         { "match": "\\b([\\p{L}_][\\p{L}\\p{N}_]*)(?=\\s*\\()", "name": "entity.name.function.call.runx" },
         { "match": "\\b\\d[\\d_]*\\b", "name": "constant.numeric.integer.runx" },
-        { "match": "[+\\-*/]", "name": "keyword.operator.arithmetic.runx" },
+        { "match": "==|!=|<=|>=|<|>", "name": "keyword.operator.comparison.runx" },
+        { "match": "&&|\\|\\||!", "name": "keyword.operator.logical.runx" },
+        { "match": "[+\\-*/%]=", "name": "keyword.operator.assignment.compound.runx" },
+        { "match": "[+\\-*/%]", "name": "keyword.operator.arithmetic.runx" },
         { "match": "=", "name": "keyword.operator.assignment.runx" },
         { "match": "[{}]", "name": "punctuation.section.block.runx" }
       ]

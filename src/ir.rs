@@ -1,23 +1,31 @@
-//! runX IR：與 CPU 架構無關的三位址中間表示。
+//! runX IR：與 CPU 架構無關的中間表示。
 //!
 //! 每個值都存放在虛擬暫存器（`VReg`）中，只會被指定一次；
-//! 原始碼的變數則對應到可重複寫入的區域槽（local）。
+//! 原始碼的變數則對應到可重複寫入的區域槽（local）或全域變數（global）。
+//! 控制流程以結構化指令表示（`If`、`While`、`For`、`Break`、`Continue`），
+//! 後端再把它們轉成 Cranelift 的基本區塊與條件分支（控制流程圖）。
+//!
 //! 一個模組包含：
 //! - 進入點（`locals` / `vregs` / `body`）：依原始碼順序排列的 `--run` 指令與 `--main` 區塊；
-//! - 自訂函數（`functions`）：只保留從進入點可以呼叫到的函數。
+//! - 自訂函數（`functions`）：只保留從進入點可以呼叫到的函數；
+//! - 全域變數（`globals`）：只保留真的被讀取的全域變數，存放在原生資料區。
 //!
-//! 後端負責把 IR 降轉為各架構的機器碼。
+//! 降轉時順便做幾個保留語意的最佳化：常數摺疊（只摺疊沒有副作用的運算式；
+//! 除以 0 保留到執行期回報）、常數條件消除（`if true`、`while false`）、
+//! 無法到達的指令移除、未使用的函數與全域變數移除。
 
 use std::fmt;
 
 use crate::ast::BinOp;
 use crate::stdlib::Builtin;
-use crate::typeck::{TExpr, TExprKind, TFunction, TStmt, TypedProgram};
+use crate::typeck::{Const, Place, TExpr, TExprKind, TFunction, TStmt, TypedProgram, const_eval};
 use crate::types::Type;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IrType {
     I64,
+    /// `bool`：0 或 1（後端使用 8 位元整數）
+    Bool,
     /// 字串：(指標, 位元組長度)。字串內容一律以 NUL 結尾（長度不含 NUL）。
     Str,
 }
@@ -32,6 +40,19 @@ pub enum IrBinOp {
     Mul,
     /// 有號除法；除以 0 時在執行期回報錯誤並結束程式
     Div,
+    /// 有號餘數（符號與被除數相同）；除以 0 時在執行期回報錯誤並結束程式
+    Rem,
+}
+
+/// Comparison of two `int` or two `bool` values (strings use [`Inst::StrEq`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IrCmp {
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -39,6 +60,10 @@ pub enum Inst {
     ConstI64 {
         dst: VReg,
         value: i64,
+    },
+    ConstBool {
+        dst: VReg,
+        value: bool,
     },
     /// 參照字串常數表中的第 `id` 個字串
     ConstStr {
@@ -53,6 +78,14 @@ pub enum Inst {
         local: usize,
         src: VReg,
     },
+    LoadGlobal {
+        dst: VReg,
+        global: usize,
+    },
+    StoreGlobal {
+        global: usize,
+        src: VReg,
+    },
     Bin {
         dst: VReg,
         op: IrBinOp,
@@ -62,6 +95,30 @@ pub enum Inst {
     Neg {
         dst: VReg,
         src: VReg,
+    },
+    /// Logical not of a `bool`.
+    Not {
+        dst: VReg,
+        src: VReg,
+    },
+    Cmp {
+        dst: VReg,
+        op: IrCmp,
+        lhs: VReg,
+        rhs: VReg,
+    },
+    /// String content equality (length and bytes, never just the address).
+    StrEq {
+        dst: VReg,
+        lhs: VReg,
+        rhs: VReg,
+    },
+    /// `dst = cond ? if_true : if_false` (both already evaluated, no side effects).
+    Select {
+        dst: VReg,
+        cond: VReg,
+        if_true: VReg,
+        if_false: VReg,
     },
     /// 將字串輸出到標準輸出
     WriteStr {
@@ -96,6 +153,113 @@ pub enum Inst {
     ExitOnFailure {
         status: VReg,
     },
+    If {
+        cond: VReg,
+        then_body: Vec<Inst>,
+        else_body: Vec<Inst>,
+    },
+    /// Each iteration runs `cond_body` and then tests `cond` (`None`: no test, an
+    /// infinite loop that only `break` / `return` can leave).
+    While {
+        cond_body: Vec<Inst>,
+        cond: Option<VReg>,
+        body: Vec<Inst>,
+    },
+    /// `for local.var in start..end` (`..=` when `inclusive`); `start` and `end`
+    /// were evaluated once before the loop. The counter never overflows, even for
+    /// `..=i64::MAX`.
+    For {
+        var: usize,
+        start: VReg,
+        end: VReg,
+        inclusive: bool,
+        body: Vec<Inst>,
+    },
+    /// Leave the innermost loop.
+    Break,
+    /// Jump to the next iteration of the innermost loop.
+    Continue,
+}
+
+impl Inst {
+    /// Control never reaches the instruction after this one.
+    pub fn is_terminator(&self) -> bool {
+        matches!(self, Inst::Ret { .. } | Inst::Break | Inst::Continue)
+    }
+
+    fn children(&self) -> impl Iterator<Item = &Vec<Inst>> {
+        let lists: [Option<&Vec<Inst>>; 2] = match self {
+            Inst::If {
+                then_body,
+                else_body,
+                ..
+            } => [Some(then_body), Some(else_body)],
+            Inst::While {
+                cond_body, body, ..
+            } => [Some(cond_body), Some(body)],
+            Inst::For { body, .. } => [Some(body), None],
+            _ => [None, None],
+        };
+        lists.into_iter().flatten()
+    }
+
+    fn children_mut(&mut self) -> Vec<&mut Vec<Inst>> {
+        match self {
+            Inst::If {
+                then_body,
+                else_body,
+                ..
+            } => vec![then_body, else_body],
+            Inst::While {
+                cond_body, body, ..
+            } => vec![cond_body, body],
+            Inst::For { body, .. } => vec![body],
+            _ => Vec::new(),
+        }
+    }
+}
+
+/// Visit every instruction, including the ones nested in control flow.
+pub fn walk<'a>(insts: &'a [Inst], f: &mut impl FnMut(&'a Inst)) {
+    for i in insts {
+        f(i);
+        for child in i.children() {
+            walk(child, f);
+        }
+    }
+}
+
+fn walk_mut(insts: &mut [Inst], f: &mut impl FnMut(&mut Inst)) {
+    for i in insts {
+        f(i);
+        for child in i.children_mut() {
+            walk_mut(child, f);
+        }
+    }
+}
+
+fn retain_deep(insts: &mut Vec<Inst>, keep: &impl Fn(&Inst) -> bool) {
+    insts.retain(keep);
+    for i in insts {
+        for child in i.children_mut() {
+            retain_deep(child, keep);
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GlobalInit {
+    I64(i64),
+    Bool(bool),
+    /// Index into the string table.
+    Str(usize),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IrGlobal {
+    pub name: String,
+    pub ty: IrType,
+    pub init: GlobalInit,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -114,6 +278,8 @@ pub struct IrFunction {
 pub struct IrModule {
     /// 字串常數表（UTF-8 位元組）
     pub strings: Vec<Vec<u8>>,
+    /// 全域變數（已移除從未被讀取的全域變數）
+    pub globals: Vec<IrGlobal>,
     /// 自訂函數（已移除未被使用的函數）
     pub functions: Vec<IrFunction>,
     /// 進入點的區域槽型別
@@ -125,30 +291,74 @@ pub struct IrModule {
 }
 
 impl IrModule {
-    /// 走訪模組中所有指令（進入點與函數）。
+    /// 走訪模組中所有指令（進入點與函數，含巢狀控制流程中的指令）。
     pub fn all_insts(&self) -> impl Iterator<Item = &Inst> {
-        self.body
-            .iter()
-            .chain(self.functions.iter().flat_map(|f| f.body.iter()))
+        let mut out = Vec::new();
+        walk(&self.body, &mut |i| out.push(i));
+        for f in &self.functions {
+            walk(&f.body, &mut |i| out.push(i));
+        }
+        out.into_iter()
     }
 }
 
 fn ir_type(t: Type) -> Option<IrType> {
     match t {
         Type::Int => Some(IrType::I64),
+        Type::Bool => Some(IrType::Bool),
         Type::Str => Some(IrType::Str),
         Type::Void => None,
+    }
+}
+
+fn intern(strings: &mut Vec<Vec<u8>>, s: &str) -> usize {
+    let bytes = s.as_bytes();
+    if let Some(i) = strings.iter().position(|b| b == bytes) {
+        return i;
+    }
+    strings.push(bytes.to_vec());
+    strings.len() - 1
+}
+
+/// The constant value of a side-effect-free expression, if it has one.
+/// Division by zero is not folded: it stays a run-time error.
+fn fold(e: &TExpr) -> Option<Const> {
+    match e.kind {
+        TExprKind::Neg(_) | TExprKind::Not(_) | TExprKind::Binary { .. } => const_eval(e, &[]).ok(),
+        _ => None,
+    }
+}
+
+fn fold_bool(e: &TExpr) -> Option<bool> {
+    match e.kind {
+        TExprKind::Bool(v) => Some(v),
+        _ => match fold(e) {
+            Some(Const::Bool(v)) => Some(v),
+            _ => None,
+        },
+    }
+}
+
+fn fold_int(e: &TExpr) -> Option<i64> {
+    match e.kind {
+        TExprKind::Int(v) => Some(v),
+        _ => match fold(e) {
+            Some(Const::Int(v)) => Some(v),
+            _ => None,
+        },
     }
 }
 
 /// 單一函數（或進入點）的降轉狀態。
 struct FnLowerer<'a> {
     strings: &'a mut Vec<Vec<u8>>,
+    /// Variables from the type checker, then hidden temporaries (`&&` / `||`).
     locals: Vec<IrType>,
     vregs: Vec<IrType>,
     body: Vec<Inst>,
     /// 各自訂函數的回傳型別
     fn_rets: &'a [Option<IrType>],
+    global_types: &'a [IrType],
 }
 
 impl FnLowerer<'_> {
@@ -157,65 +367,79 @@ impl FnLowerer<'_> {
         VReg(self.vregs.len() as u32 - 1)
     }
 
-    fn intern(&mut self, s: &str) -> usize {
-        let bytes = s.as_bytes();
-        if let Some(i) = self.strings.iter().position(|b| b == bytes) {
-            return i;
-        }
-        self.strings.push(bytes.to_vec());
-        self.strings.len() - 1
-    }
-
     fn emit(&mut self, i: Inst) {
         self.body.push(i);
     }
 
-    /// 降轉運算式；void 呼叫回傳 None。
-    fn expr(&mut self, e: &TExpr) -> Option<VReg> {
-        match &e.kind {
-            TExprKind::Int(v) => {
+    /// Lower into a separate instruction list (a nested block).
+    fn nested(&mut self, f: impl FnOnce(&mut Self)) -> Vec<Inst> {
+        let outer = std::mem::take(&mut self.body);
+        f(self);
+        std::mem::replace(&mut self.body, outer)
+    }
+
+    fn constant(&mut self, c: &Const) -> VReg {
+        match c {
+            Const::Int(value) => {
                 let dst = self.vreg(IrType::I64);
-                self.emit(Inst::ConstI64 { dst, value: *v });
-                Some(dst)
+                self.emit(Inst::ConstI64 { dst, value: *value });
+                dst
             }
-            TExprKind::Str(s) => {
-                let id = self.intern(s);
+            Const::Bool(value) => {
+                let dst = self.vreg(IrType::Bool);
+                self.emit(Inst::ConstBool { dst, value: *value });
+                dst
+            }
+            Const::Str(s) => {
+                let id = intern(self.strings, s);
                 let dst = self.vreg(IrType::Str);
                 self.emit(Inst::ConstStr { dst, id });
-                Some(dst)
+                dst
             }
+        }
+    }
+
+    fn value(&mut self, e: &TExpr) -> VReg {
+        self.expr(e).expect("type checking guarantees a value")
+    }
+
+    /// 降轉運算式；void 呼叫回傳 None。
+    fn expr(&mut self, e: &TExpr) -> Option<VReg> {
+        if let Some(c) = fold(e) {
+            return Some(self.constant(&c));
+        }
+        match &e.kind {
+            TExprKind::Int(v) => Some(self.constant(&Const::Int(*v))),
+            TExprKind::Bool(v) => Some(self.constant(&Const::Bool(*v))),
+            TExprKind::Str(s) => Some(self.constant(&Const::Str(s.clone()))),
             TExprKind::Local(local) => {
                 let dst = self.vreg(self.locals[*local]);
                 self.emit(Inst::LoadLocal { dst, local: *local });
                 Some(dst)
             }
+            TExprKind::Global(global) => {
+                let dst = self.vreg(self.global_types[*global]);
+                self.emit(Inst::LoadGlobal {
+                    dst,
+                    global: *global,
+                });
+                Some(dst)
+            }
             TExprKind::Neg(inner) => {
-                let src = self.expr(inner)?;
+                let src = self.value(inner);
                 let dst = self.vreg(IrType::I64);
                 self.emit(Inst::Neg { dst, src });
                 Some(dst)
             }
-            TExprKind::Binary { op, lhs, rhs } => {
-                let lhs = self.expr(lhs)?;
-                let rhs = self.expr(rhs)?;
-                let op = match op {
-                    BinOp::Add => IrBinOp::Add,
-                    BinOp::Sub => IrBinOp::Sub,
-                    BinOp::Mul => IrBinOp::Mul,
-                    BinOp::Div => IrBinOp::Div,
-                };
-                let dst = self.vreg(IrType::I64);
-                self.emit(Inst::Bin { dst, op, lhs, rhs });
+            TExprKind::Not(inner) => {
+                let src = self.value(inner);
+                let dst = self.vreg(IrType::Bool);
+                self.emit(Inst::Not { dst, src });
                 Some(dst)
             }
+            TExprKind::Binary { op, lhs, rhs } => Some(self.binary(*op, lhs, rhs)),
             TExprKind::FnCall { func, args } => {
-                let args: Vec<VReg> = args
-                    .iter()
-                    .map(|a| {
-                        self.expr(a)
-                            .expect("type checking guarantees argument values")
-                    })
-                    .collect();
+                let args: Vec<VReg> = args.iter().map(|a| self.value(a)).collect();
                 let dst = self.fn_rets[*func].map(|t| self.vreg(t));
                 self.emit(Inst::Call {
                     dst,
@@ -225,12 +449,25 @@ impl FnLowerer<'_> {
                 dst
             }
             TExprKind::Call { builtin, args } => {
-                let arg = self.expr(&args[0])?;
+                let arg = self.value(&args[0]);
                 match builtin {
                     Builtin::IoPrint | Builtin::IoWrite => {
                         let newline = *builtin == Builtin::IoPrint;
                         match args[0].ty {
                             Type::Str => self.emit(Inst::WriteStr { src: arg, newline }),
+                            Type::Bool => {
+                                // `true` / `false`: pick one of two constant strings.
+                                let t = self.constant(&Const::Str("true".into()));
+                                let f = self.constant(&Const::Str("false".into()));
+                                let dst = self.vreg(IrType::Str);
+                                self.emit(Inst::Select {
+                                    dst,
+                                    cond: arg,
+                                    if_true: t,
+                                    if_false: f,
+                                });
+                                self.emit(Inst::WriteStr { src: dst, newline });
+                            }
                             _ => self.emit(Inst::WriteI64 { src: arg, newline }),
                         }
                         None
@@ -250,50 +487,215 @@ impl FnLowerer<'_> {
         }
     }
 
+    fn binary(&mut self, op: BinOp, lhs: &TExpr, rhs: &TExpr) -> VReg {
+        if op.is_logical() {
+            // Short-circuit: the right operand only runs when it decides the result.
+            let tmp = self.locals.len();
+            self.locals.push(IrType::Bool);
+            let l = self.value(lhs);
+            self.emit(Inst::StoreLocal { local: tmp, src: l });
+            let eval_rhs = self.nested(|s| {
+                let r = s.value(rhs);
+                s.emit(Inst::StoreLocal { local: tmp, src: r });
+            });
+            let (then_body, else_body) = if op == BinOp::And {
+                (eval_rhs, Vec::new())
+            } else {
+                (Vec::new(), eval_rhs)
+            };
+            self.emit(Inst::If {
+                cond: l,
+                then_body,
+                else_body,
+            });
+            let dst = self.vreg(IrType::Bool);
+            self.emit(Inst::LoadLocal { dst, local: tmp });
+            return dst;
+        }
+        let l = self.value(lhs);
+        let r = self.value(rhs);
+        let cmp = |op| match op {
+            BinOp::Eq => Some(IrCmp::Eq),
+            BinOp::Ne => Some(IrCmp::Ne),
+            BinOp::Lt => Some(IrCmp::Lt),
+            BinOp::Le => Some(IrCmp::Le),
+            BinOp::Gt => Some(IrCmp::Gt),
+            BinOp::Ge => Some(IrCmp::Ge),
+            _ => None,
+        };
+        if let Some(c) = cmp(op) {
+            let dst = self.vreg(IrType::Bool);
+            if lhs.ty == Type::Str {
+                self.emit(Inst::StrEq {
+                    dst,
+                    lhs: l,
+                    rhs: r,
+                });
+                if c == IrCmp::Ne {
+                    let not = self.vreg(IrType::Bool);
+                    self.emit(Inst::Not { dst: not, src: dst });
+                    return not;
+                }
+            } else {
+                self.emit(Inst::Cmp {
+                    dst,
+                    op: c,
+                    lhs: l,
+                    rhs: r,
+                });
+            }
+            return dst;
+        }
+        let op = match op {
+            BinOp::Add => IrBinOp::Add,
+            BinOp::Sub => IrBinOp::Sub,
+            BinOp::Mul => IrBinOp::Mul,
+            BinOp::Div => IrBinOp::Div,
+            BinOp::Rem => IrBinOp::Rem,
+            _ => unreachable!("comparisons and logic are handled above"),
+        };
+        let dst = self.vreg(IrType::I64);
+        self.emit(Inst::Bin {
+            dst,
+            op,
+            lhs: l,
+            rhs: r,
+        });
+        dst
+    }
+
     fn stmts(&mut self, body: &[TStmt]) {
         for s in body {
-            match s {
-                TStmt::Let { local, value } | TStmt::Assign { local, value } => {
-                    let src = self.expr(value).expect("type checking guarantees a value");
-                    self.emit(Inst::StoreLocal { local: *local, src });
-                }
-                TStmt::Expr(e) => {
-                    self.expr(e);
-                }
-                TStmt::Return(value) => {
-                    let src = value.as_ref().and_then(|v| self.expr(v));
-                    self.emit(Inst::Ret { src });
-                }
-                TStmt::RunShell(cmd) => {
-                    let cmd = self.expr(cmd).expect("string value");
-                    let dst = self.vreg(IrType::I64);
-                    self.emit(Inst::Shell { dst, cmd });
-                    self.emit(Inst::ExitOnFailure { status: dst });
-                }
+            if self.body.last().is_some_and(Inst::is_terminator) {
+                // Unreachable (e.g. after a branch removed by a constant condition).
+                return;
             }
+            self.stmt(s);
         }
     }
+
+    fn stmt(&mut self, s: &TStmt) {
+        match s {
+            TStmt::Let { local, value }
+            | TStmt::Assign {
+                place: Place::Local(local),
+                value,
+            } => {
+                let src = self.value(value);
+                self.emit(Inst::StoreLocal { local: *local, src });
+            }
+            TStmt::Assign {
+                place: Place::Global(global),
+                value,
+            } => {
+                let src = self.value(value);
+                self.emit(Inst::StoreGlobal {
+                    global: *global,
+                    src,
+                });
+            }
+            TStmt::Expr(e) => {
+                self.expr(e);
+            }
+            TStmt::Return(value) => {
+                let src = value.as_ref().and_then(|v| self.expr(v));
+                self.emit(Inst::Ret { src });
+            }
+            TStmt::RunShell(cmd) => {
+                let cmd = self.value(cmd);
+                let dst = self.vreg(IrType::I64);
+                self.emit(Inst::Shell { dst, cmd });
+                self.emit(Inst::ExitOnFailure { status: dst });
+            }
+            TStmt::If {
+                cond,
+                then_body,
+                else_body,
+            } => match fold_bool(cond) {
+                // Constant condition: only the branch that can run is compiled.
+                Some(true) => self.stmts(then_body),
+                Some(false) => self.stmts(else_body),
+                None => {
+                    let cond = self.value(cond);
+                    let then_body = self.nested(|s| s.stmts(then_body));
+                    let else_body = self.nested(|s| s.stmts(else_body));
+                    self.emit(Inst::If {
+                        cond,
+                        then_body,
+                        else_body,
+                    });
+                }
+            },
+            TStmt::While { cond, body } => {
+                let (cond_body, cond) = match fold_bool(cond) {
+                    Some(false) => return,
+                    Some(true) => (Vec::new(), None),
+                    None => {
+                        let mut v = None;
+                        let cond_body = self.nested(|s| v = Some(s.value(cond)));
+                        (cond_body, v)
+                    }
+                };
+                let body = self.nested(|s| s.stmts(body));
+                self.emit(Inst::While {
+                    cond_body,
+                    cond,
+                    body,
+                });
+            }
+            TStmt::For {
+                var,
+                start,
+                end,
+                inclusive,
+                body,
+            } => {
+                if let (Some(a), Some(b)) = (fold_int(start), fold_int(end))
+                    && (a > b || (a == b && !inclusive))
+                {
+                    return; // empty constant range
+                }
+                let start = self.value(start);
+                let end = self.value(end);
+                let body = self.nested(|s| s.stmts(body));
+                self.emit(Inst::For {
+                    var: *var,
+                    start,
+                    end,
+                    inclusive: *inclusive,
+                    body,
+                });
+            }
+            TStmt::Break => self.emit(Inst::Break),
+            TStmt::Continue => self.emit(Inst::Continue),
+        }
+    }
+}
+
+fn locals_of(locals: &[crate::typeck::Local]) -> Vec<IrType> {
+    locals
+        .iter()
+        .map(|l| ir_type(l.ty).expect("variables are never void"))
+        .collect()
 }
 
 fn lower_function(
     f: &TFunction,
     strings: &mut Vec<Vec<u8>>,
     fn_rets: &[Option<IrType>],
+    global_types: &[IrType],
 ) -> IrFunction {
     let mut l = FnLowerer {
         strings,
-        locals: f
-            .locals
-            .iter()
-            .map(|l| ir_type(l.ty).expect("variables are never void"))
-            .collect(),
+        locals: locals_of(&f.locals),
         vregs: Vec::new(),
         body: Vec::new(),
         fn_rets,
+        global_types,
     };
     l.stmts(&f.body);
-    // void 函數結尾補上隱含的 return（有回傳值的函數已由型別檢查保證有 return）。
-    if !matches!(l.body.last(), Some(Inst::Ret { .. })) {
+    // void 函數結尾補上隱含的 return（有回傳值的函數已由型別檢查保證每條路徑都有 return）。
+    if f.ret == Type::Void && !matches!(l.body.last(), Some(Inst::Ret { .. })) {
         l.emit(Inst::Ret { src: None });
     }
     IrFunction {
@@ -310,42 +712,47 @@ fn lower_function(
     }
 }
 
-fn calls(body: &[Inst]) -> impl Iterator<Item = usize> + '_ {
-    body.iter().filter_map(|i| match i {
-        Inst::Call { func, .. } => Some(*func),
-        _ => None,
-    })
+fn calls(body: &[Inst]) -> Vec<usize> {
+    let mut out = Vec::new();
+    walk(body, &mut |i| {
+        if let Inst::Call { func, .. } = i {
+            out.push(*func);
+        }
+    });
+    out
 }
 
-/// 將型別檢查後的程式降轉為 IR，並移除從進入點無法到達的函數。
+/// 將型別檢查後的程式降轉為 IR，並移除從進入點無法到達的函數與從未被讀取的全域變數。
 pub fn lower(p: &TypedProgram) -> IrModule {
     let fn_rets: Vec<Option<IrType>> = p.functions.iter().map(|f| ir_type(f.ret)).collect();
+    let global_types: Vec<IrType> = p
+        .globals
+        .iter()
+        .map(|g| ir_type(g.ty).expect("globals are never void"))
+        .collect();
     let mut strings = Vec::new();
 
     let mut entry = FnLowerer {
         strings: &mut strings,
-        locals: p
-            .locals
-            .iter()
-            .map(|l| ir_type(l.ty).expect("variables are never void"))
-            .collect(),
+        locals: locals_of(&p.locals),
         vregs: Vec::new(),
         body: Vec::new(),
         fn_rets: &fn_rets,
+        global_types: &global_types,
     };
     entry.stmts(&p.body);
-    let (locals, vregs, body) = (entry.locals, entry.vregs, entry.body);
+    let (locals, vregs, mut body) = (entry.locals, entry.vregs, entry.body);
 
     // 從進入點出發，找出所有可到達的函數。
     let mut reachable = vec![false; p.functions.len()];
-    let mut work: Vec<usize> = calls(&body).collect();
+    let mut work: Vec<usize> = calls(&body);
     let mut lowered: Vec<Option<IrFunction>> = vec![None; p.functions.len()];
     while let Some(id) = work.pop() {
         if reachable[id] {
             continue;
         }
         reachable[id] = true;
-        let f = lower_function(&p.functions[id], &mut strings, &fn_rets);
+        let f = lower_function(&p.functions[id], &mut strings, &fn_rets, &global_types);
         work.extend(calls(&f.body));
         lowered[id] = Some(f);
     }
@@ -359,14 +766,47 @@ pub fn lower(p: &TypedProgram) -> IrModule {
             functions.push(f);
         }
     }
-    let fix = |insts: &mut Vec<Inst>| {
-        for i in insts {
-            if let Inst::Call { func, .. } = i {
-                *func = remap[*func];
+
+    // 全域變數：從未被讀取的全域變數不需要儲存空間，寫入它的指令也一併移除
+    // （被寫入的值本身仍會求值，因此函數呼叫等副作用都會保留）。
+    let mut read = vec![false; p.globals.len()];
+    for insts in std::iter::once(&body).chain(functions.iter().map(|f| &f.body)) {
+        walk(insts, &mut |i| {
+            if let Inst::LoadGlobal { global, .. } = i {
+                read[*global] = true;
             }
+        });
+    }
+    let keep = |i: &Inst| !matches!(i, Inst::StoreGlobal { global, .. } if !read[*global]);
+    let mut gremap = vec![usize::MAX; p.globals.len()];
+    let mut globals = Vec::new();
+    for (id, g) in p.globals.iter().enumerate() {
+        if !read[id] {
+            continue;
         }
+        gremap[id] = globals.len();
+        let init = match &g.init {
+            Const::Int(v) => GlobalInit::I64(*v),
+            Const::Bool(v) => GlobalInit::Bool(*v),
+            Const::Str(s) => GlobalInit::Str(intern(&mut strings, s)),
+        };
+        globals.push(IrGlobal {
+            name: g.name.clone(),
+            ty: global_types[id],
+            init,
+        });
+    }
+
+    let fix = |insts: &mut Vec<Inst>| {
+        retain_deep(insts, &keep);
+        walk_mut(insts, &mut |i| match i {
+            Inst::Call { func, .. } => *func = remap[*func],
+            Inst::LoadGlobal { global, .. } | Inst::StoreGlobal { global, .. } => {
+                *global = gremap[*global]
+            }
+            _ => {}
+        });
     };
-    let mut body = body;
     fix(&mut body);
     for f in &mut functions {
         fix(&mut f.body);
@@ -374,6 +814,7 @@ pub fn lower(p: &TypedProgram) -> IrModule {
 
     IrModule {
         strings,
+        globals,
         functions,
         locals,
         vregs,
@@ -391,6 +832,7 @@ impl fmt::Display for IrType {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             IrType::I64 => "i64",
+            IrType::Bool => "bool",
             IrType::Str => "str",
         })
     }
@@ -401,40 +843,107 @@ fn fmt_body(
     m: &IrModule,
     vregs: &[IrType],
     body: &[Inst],
+    depth: usize,
 ) -> fmt::Result {
     let t = |v: &VReg| vregs[v.0 as usize];
+    let pad = "  ".repeat(depth);
     for inst in body {
+        write!(f, "{pad}")?;
         match inst {
-            Inst::ConstI64 { dst, value } => writeln!(f, "  {dst}: i64 = const {value}")?,
-            Inst::ConstStr { dst, id } => writeln!(f, "  {dst}: str = const str.{id}")?,
+            Inst::ConstI64 { dst, value } => writeln!(f, "{dst}: i64 = const {value}")?,
+            Inst::ConstBool { dst, value } => writeln!(f, "{dst}: bool = const {value}")?,
+            Inst::ConstStr { dst, id } => writeln!(f, "{dst}: str = const str.{id}")?,
             Inst::LoadLocal { dst, local } => {
-                writeln!(f, "  {dst}: {} = load local.{local}", t(dst))?
+                writeln!(f, "{dst}: {} = load local.{local}", t(dst))?
             }
-            Inst::StoreLocal { local, src } => writeln!(f, "  store local.{local}, {src}")?,
+            Inst::StoreLocal { local, src } => writeln!(f, "store local.{local}, {src}")?,
+            Inst::LoadGlobal { dst, global } => {
+                writeln!(f, "{dst}: {} = load global.{global}", t(dst))?
+            }
+            Inst::StoreGlobal { global, src } => writeln!(f, "store global.{global}, {src}")?,
             Inst::Bin { dst, op, lhs, rhs } => {
                 let name = format!("{op:?}").to_lowercase();
-                writeln!(f, "  {dst}: i64 = {name} {lhs}, {rhs}")?
+                writeln!(f, "{dst}: i64 = {name} {lhs}, {rhs}")?
             }
-            Inst::Neg { dst, src } => writeln!(f, "  {dst}: i64 = neg {src}")?,
+            Inst::Neg { dst, src } => writeln!(f, "{dst}: i64 = neg {src}")?,
+            Inst::Not { dst, src } => writeln!(f, "{dst}: bool = not {src}")?,
+            Inst::Cmp { dst, op, lhs, rhs } => {
+                let name = format!("{op:?}").to_lowercase();
+                writeln!(f, "{dst}: bool = cmp.{name} {lhs}, {rhs}")?
+            }
+            Inst::StrEq { dst, lhs, rhs } => writeln!(f, "{dst}: bool = str.eq {lhs}, {rhs}")?,
+            Inst::Select {
+                dst,
+                cond,
+                if_true,
+                if_false,
+            } => writeln!(
+                f,
+                "{dst}: {} = select {cond}, {if_true}, {if_false}",
+                t(dst)
+            )?,
             Inst::WriteStr { src, newline } => {
-                writeln!(f, "  write.str {src}{}", if *newline { ", nl" } else { "" })?
+                writeln!(f, "write.str {src}{}", if *newline { ", nl" } else { "" })?
             }
             Inst::WriteI64 { src, newline } => {
-                writeln!(f, "  write.i64 {src}{}", if *newline { ", nl" } else { "" })?
+                writeln!(f, "write.i64 {src}{}", if *newline { ", nl" } else { "" })?
             }
-            Inst::StrLen { dst, src } => writeln!(f, "  {dst}: i64 = str.len {src}")?,
+            Inst::StrLen { dst, src } => writeln!(f, "{dst}: i64 = str.len {src}")?,
             Inst::Call { dst, func, args } => {
                 let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
                 let callee = &m.functions[*func].name;
                 match dst {
-                    Some(d) => writeln!(f, "  {d}: {} = call {callee}({})", t(d), args.join(", "))?,
-                    None => writeln!(f, "  call {callee}({})", args.join(", "))?,
+                    Some(d) => writeln!(f, "{d}: {} = call {callee}({})", t(d), args.join(", "))?,
+                    None => writeln!(f, "call {callee}({})", args.join(", "))?,
                 }
             }
-            Inst::Ret { src: Some(s) } => writeln!(f, "  ret {s}")?,
-            Inst::Ret { src: None } => writeln!(f, "  ret")?,
-            Inst::Shell { dst, cmd } => writeln!(f, "  {dst}: i64 = shell {cmd}")?,
-            Inst::ExitOnFailure { status } => writeln!(f, "  exit.on_failure {status}")?,
+            Inst::Ret { src: Some(s) } => writeln!(f, "ret {s}")?,
+            Inst::Ret { src: None } => writeln!(f, "ret")?,
+            Inst::Shell { dst, cmd } => writeln!(f, "{dst}: i64 = shell {cmd}")?,
+            Inst::ExitOnFailure { status } => writeln!(f, "exit.on_failure {status}")?,
+            Inst::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                writeln!(f, "if {cond} {{")?;
+                fmt_body(f, m, vregs, then_body, depth + 1)?;
+                if !else_body.is_empty() {
+                    writeln!(f, "{pad}}} else {{")?;
+                    fmt_body(f, m, vregs, else_body, depth + 1)?;
+                }
+                writeln!(f, "{pad}}}")?;
+            }
+            Inst::While {
+                cond_body,
+                cond,
+                body,
+            } => {
+                match cond {
+                    Some(c) => {
+                        writeln!(f, "while {{")?;
+                        fmt_body(f, m, vregs, cond_body, depth + 1)?;
+                        writeln!(f, "{pad}}} test {c} {{")?;
+                    }
+                    None => writeln!(f, "loop {{")?,
+                }
+                fmt_body(f, m, vregs, body, depth + 1)?;
+                writeln!(f, "{pad}}}")?;
+            }
+            Inst::For {
+                var,
+                start,
+                end,
+                inclusive,
+                body,
+            } => {
+                let range = if *inclusive { "..=" } else { ".." };
+                writeln!(f, "for local.{var} in {start}{range}{end} {{")?;
+                fmt_body(f, m, vregs, body, depth + 1)?;
+                writeln!(f, "{pad}}}")?;
+            }
+            Inst::Break => writeln!(f, "break")?,
+            Inst::Continue => writeln!(f, "continue")?,
         }
     }
     Ok(())
@@ -444,6 +953,14 @@ impl fmt::Display for IrModule {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         for (i, s) in self.strings.iter().enumerate() {
             writeln!(f, "str.{i} = {:?}", String::from_utf8_lossy(s))?;
+        }
+        for (i, g) in self.globals.iter().enumerate() {
+            let init = match g.init {
+                GlobalInit::I64(v) => v.to_string(),
+                GlobalInit::Bool(v) => v.to_string(),
+                GlobalInit::Str(id) => format!("str.{id}"),
+            };
+            writeln!(f, "global.{i}: {} = {init}  // {}", g.ty, g.name)?;
         }
         for func in &self.functions {
             let params: Vec<String> = func
@@ -457,14 +974,14 @@ impl fmt::Display for IrModule {
             for (i, t) in func.locals.iter().enumerate().skip(func.params.len()) {
                 writeln!(f, "  local.{i}: {t}")?;
             }
-            fmt_body(f, self, &func.vregs, &func.body)?;
+            fmt_body(f, self, &func.vregs, &func.body, 1)?;
             writeln!(f, "}}")?;
         }
         writeln!(f, "entry {{")?;
         for (i, t) in self.locals.iter().enumerate() {
             writeln!(f, "  local.{i}: {t}")?;
         }
-        fmt_body(f, self, &self.vregs, &self.body)?;
+        fmt_body(f, self, &self.vregs, &self.body, 1)?;
         writeln!(f, "  exit 0\n}}")
     }
 }
@@ -517,11 +1034,13 @@ mod tests {
 
     #[test]
     fn arithmetic_ir_and_display() {
-        let m = lower_src("--init using io\n--run\nio.print(1 + 2 * 3)\n--end");
+        let m = lower_src(
+            "--init using io\n--run\nint a = 1\nint b = 2\nint c = 3\nio.print(a + b * c)\n--end",
+        );
         let text = m.to_string();
-        assert!(text.contains("%3: i64 = mul %1, %2"), "{text}");
-        assert!(text.contains("%4: i64 = add %0, %3"), "{text}");
-        assert!(text.contains("write.i64 %4, nl"), "{text}");
+        assert!(text.contains("%6: i64 = mul %4, %5"), "{text}");
+        assert!(text.contains("%7: i64 = add %3, %6"), "{text}");
+        assert!(text.contains("write.i64 %7, nl"), "{text}");
     }
 
     // ───────────── v0.0.2 ─────────────
@@ -557,6 +1076,153 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("call add(%0, %1)"), "{text}");
+    }
+
+    // ───────────── v0.0.3 ─────────────
+
+    fn count(m: &IrModule, pred: impl Fn(&Inst) -> bool) -> usize {
+        m.all_insts().filter(|i| pred(i)).count()
+    }
+
+    #[test]
+    fn constant_folding_keeps_runtime_errors() {
+        let m = lower_src(
+            "--init using io\n--main\nio.print(1 + 2 * 3)\nio.print(7 % 4 == 3)\n--end\n",
+        );
+        assert_eq!(
+            count(&m, |i| matches!(i, Inst::Bin { .. } | Inst::Cmp { .. })),
+            0
+        );
+        assert!(
+            m.all_insts()
+                .any(|i| matches!(i, Inst::ConstI64 { value: 7, .. }))
+        );
+        // `1 / 0` is not folded: it must still fail at run time
+        let m = lower_src("--init using io\n--main\nio.print(1 / 0)\n--end\n");
+        assert_eq!(
+            count(&m, |i| matches!(
+                i,
+                Inst::Bin {
+                    op: IrBinOp::Div,
+                    ..
+                }
+            )),
+            1
+        );
+        // wrapping like the machine code
+        let m = lower_src(
+            "--init using io\n--main\nio.print((-9223372036854775807 - 1) / -1)\n--end\n",
+        );
+        assert!(m.all_insts().any(|i| matches!(
+            i,
+            Inst::ConstI64 {
+                value: i64::MIN,
+                ..
+            }
+        )));
+    }
+
+    #[test]
+    fn short_circuit_is_control_flow() {
+        let m = lower_src(
+            "--init using io\nside -> bool {\n  io.print(1)\n  return true\n}\n\
+             --main\nbool a = true\nbool x = a && side()\nbool y = a || side()\n--end\n",
+        );
+        // the call to `side` sits inside the conditional branch, not before it
+        let ifs: Vec<&Inst> = m
+            .body
+            .iter()
+            .filter(|i| matches!(i, Inst::If { .. }))
+            .collect();
+        assert_eq!(ifs.len(), 2);
+        assert!(matches!(ifs[0], Inst::If { then_body, else_body, .. }
+            if then_body.iter().any(|i| matches!(i, Inst::Call { .. })) && else_body.is_empty()));
+        assert!(matches!(ifs[1], Inst::If { then_body, else_body, .. }
+            if then_body.is_empty() && else_body.iter().any(|i| matches!(i, Inst::Call { .. }))));
+        assert!(!m.body.iter().any(|i| matches!(i, Inst::Call { .. })));
+        // `false && side()` folds to `false` without ever calling `side`
+        let m = lower_src(
+            "--init using io\nside -> bool {\n  return true\n}\n--main\nio.print(false && side())\n--end\n",
+        );
+        assert!(m.functions.is_empty());
+    }
+
+    #[test]
+    fn constant_conditions_remove_branches_and_functions() {
+        let m = lower_src(
+            "--init using io\nonly_else {\n  io.print(2)\n}\nonly_then {\n  io.print(1)\n}\n\
+             --main\nif 1 > 2 {\n  only_then()\n} else {\n  only_else()\n}\n\
+             while false {\n  only_then()\n}\nfor i in 5..5 {\n  only_then()\n}\n--end\n",
+        );
+        assert_eq!(m.functions.len(), 1);
+        assert_eq!(m.functions[0].name, "only_else");
+        assert_eq!(
+            count(&m, |i| matches!(
+                i,
+                Inst::If { .. } | Inst::While { .. } | Inst::For { .. }
+            )),
+            0
+        );
+        // `while true` keeps the loop but drops the test
+        let m = lower_src("--main\nwhile true {\n  break\n}\n--end\n");
+        assert!(
+            matches!(&m.body[0], Inst::While { cond: None, body, .. } if body == &vec![Inst::Break])
+        );
+    }
+
+    #[test]
+    fn loops_and_control_flow_ir() {
+        let m = lower_src(
+            "--init using io\n--main\nint n = 3\nfor i in 0..=n {\n  if i == 1 {\n    continue\n  }\n  io.print(i)\n}\n\
+             int x = 0\nwhile x < n {\n  x += 1\n  if x == 2 {\n    break\n  }\n}\n--end\n",
+        );
+        assert!(m.body.iter().any(|i| matches!(
+            i,
+            Inst::For {
+                inclusive: true,
+                ..
+            }
+        )));
+        assert!(m.body.iter().any(
+            |i| matches!(i, Inst::While { cond: Some(_), cond_body, .. } if !cond_body.is_empty())
+        ));
+        assert_eq!(count(&m, |i| *i == Inst::Continue), 1);
+        assert_eq!(count(&m, |i| *i == Inst::Break), 1);
+        let text = m.to_string();
+        assert!(text.contains("for local.1 in %"), "{text}");
+        assert!(text.contains("continue"), "{text}");
+    }
+
+    #[test]
+    fn globals_are_data_and_unread_ones_are_removed() {
+        let m = lower_src(
+            "--init using io\n--init using string\nint counter = 0\nint unused = 5\nstring name = \"rx\"\n\
+             bool on = true\nbump {\n  counter += 1\n  unused = 7\n}\n--run bump\n--main\nio.print(counter)\n\
+             io.print(name)\nio.print(on)\n--end\n",
+        );
+        let names: Vec<&str> = m.globals.iter().map(|g| g.name.as_str()).collect();
+        assert_eq!(names, vec!["counter", "name", "on"]);
+        assert_eq!(m.globals[0].init, GlobalInit::I64(0));
+        assert_eq!(m.globals[2].init, GlobalInit::Bool(true));
+        let GlobalInit::Str(id) = m.globals[1].init else {
+            panic!()
+        };
+        assert_eq!(m.strings[id], b"rx");
+        // the store to the never-read global is gone, the one to `counter` stays
+        assert_eq!(count(&m, |i| matches!(i, Inst::StoreGlobal { .. })), 1);
+        let text = m.to_string();
+        assert!(text.contains("global.0: i64 = 0  // counter"), "{text}");
+    }
+
+    #[test]
+    fn bool_printing_and_string_equality() {
+        let m = lower_src(
+            "--init using io\n--init using string\n--main\nstring a = \"x\"\nbool b = a != \"y\"\nio.print(b)\n--end\n",
+        );
+        assert_eq!(count(&m, |i| matches!(i, Inst::StrEq { .. })), 1);
+        assert_eq!(count(&m, |i| matches!(i, Inst::Not { .. })), 1);
+        assert_eq!(count(&m, |i| matches!(i, Inst::Select { .. })), 1);
+        assert!(m.strings.contains(&b"true".to_vec()) && m.strings.contains(&b"false".to_vec()));
     }
 
     #[test]

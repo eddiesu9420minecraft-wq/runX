@@ -1,20 +1,31 @@
 //! 語法分析：Token → AST（遞迴下降）。
 //!
-//! 文法（v0.0.2）：
+//! 文法（v0.0.3）：
 //! ```text
 //! program   := NL* init* item*
 //! init      := "--init" "using" IDENT NL+
-//! item      := function | run | main
-//! function  := IDENT ("(" params? ")")? ("->" IDENT)? "{" NL* stmt* "}" NL+
+//! item      := function | global | run | main
+//! global    := IDENT IDENT "=" expr NL+
+//! function  := IDENT ("(" params? ")")? ("->" IDENT)? block NL+
 //! params    := IDENT IDENT ("," IDENT IDENT)*
 //! run       := "--run" (IDENT | IDENT "(" args? ")") NL+
 //! main      := "--main" NL stmt* "--end" NL+
 //!            | "--run" NL stmt* "--end" NL+          （v0.0.1 舊語法，已淘汰）
-//! stmt      := (IDENT IDENT "=" expr | IDENT "=" expr | "return" expr? | expr) NL
-//! expr      := term (("+" | "-") term)*
-//! term      := unary (("*" | "/") unary)*
-//! unary     := "-" unary | primary
-//! primary   := INT | STRING | IDENT | IDENT "(" args? ")"
+//! block     := "{" NL* stmt* "}"
+//! stmt      := ( IDENT IDENT "=" expr
+//!              | IDENT ("=" | "+=" | "-=" | "*=" | "/=" | "%=") expr
+//!              | "return" expr? | "break" | "continue"
+//!              | "if" expr block ("else" "if" expr block)* ("else" block)?
+//!              | "while" expr block
+//!              | "for" IDENT "in" expr (".." | "..=") expr block
+//!              | expr ) NL
+//! expr      := and ("||" and)*
+//! and       := cmp ("&&" cmp)*
+//! cmp       := sum (("==" | "!=" | "<" | "<=" | ">" | ">=") sum)?   （不可連鎖）
+//! sum       := term (("+" | "-") term)*
+//! term      := unary (("*" | "/" | "%") unary)*
+//! unary     := ("-" | "!") unary | primary
+//! primary   := INT | STRING | "true" | "false" | IDENT | IDENT "(" args? ")"
 //!            | IDENT "." IDENT "(" args? ")" | "(" expr ")"
 //! ```
 
@@ -31,11 +42,14 @@ struct Parser {
 
 type PResult<T> = Result<T, Diagnostic>;
 
-/// 區塊的結尾符號：`--end`（--main）或 `}`（函數）。
+/// 區塊的結尾符號：`--end`（--main）或 `}`（函數、if / while / for 區塊）。
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Closer {
     End,
+    /// function body
     Brace,
+    /// `if` / `else` / `while` / `for` body
+    Block,
 }
 
 impl Parser {
@@ -119,6 +133,9 @@ impl Parser {
                     ) {
                         return;
                     }
+                    if self.looks_like_global() {
+                        return;
+                    }
                     // 函數宣告：IDENT 後面接 `(`、`->` 或 `{`
                     if matches!(self.peek(), TokenKind::Ident(_))
                         && matches!(
@@ -133,6 +150,13 @@ impl Parser {
                 }
             }
         }
+    }
+
+    /// `<type> <name> =` at the top level declares a global variable.
+    fn looks_like_global(&self) -> bool {
+        matches!(self.peek(), TokenKind::Ident(_))
+            && matches!(self.peek_at(1), TokenKind::Ident(_))
+            && matches!(self.peek_at(2), TokenKind::Assign)
     }
 
     /// 目前這一行是否以 `{` 結尾（用來分辨函數宣告與一般呼叫）。
@@ -163,6 +187,7 @@ impl Parser {
         let mut program = Program {
             inits: Vec::new(),
             functions: Vec::new(),
+            globals: Vec::new(),
             entry: Vec::new(),
             body: Vec::new(),
             warnings: Vec::new(),
@@ -220,6 +245,16 @@ impl Parser {
                         }
                     }
                 }
+                TokenKind::Ident(_) if self.looks_like_global() => {
+                    seen_item = true;
+                    match self.global() {
+                        Ok(g) => program.globals.push(g),
+                        Err(e) => {
+                            self.errors.push(e);
+                            self.recover_item();
+                        }
+                    }
+                }
                 TokenKind::Ident(_) if self.looks_like_function() => {
                     seen_item = true;
                     match self.function() {
@@ -246,7 +281,7 @@ impl Parser {
                             start,
                         )
                         .with_help(
-                            "only `--init`, `--run`, `--main` and function declarations are allowed at the top level",
+                            "only `--init`, `--run`, `--main`, functions and global variables (`int x = 0`) are allowed at the top level",
                         ),
                     );
                     self.recover_item();
@@ -307,8 +342,17 @@ impl Parser {
                     self.bump();
                     return body;
                 }
-                TokenKind::RBrace if closer == Closer::Brace => {
+                TokenKind::RBrace if closer != Closer::End => {
                     self.bump();
+                    return body;
+                }
+                TokenKind::End => {
+                    // A `{` block left open inside `--main`: report it and let the
+                    // enclosing `--main` block consume the `--end`.
+                    self.errors.push(
+                        Diagnostic::new("E0109", "unclosed block: missing `}`", start)
+                            .with_help("add `}` to close the block before `--end`"),
+                    );
                     return body;
                 }
                 TokenKind::Eof => {
@@ -318,6 +362,7 @@ impl Parser {
                             ("E0103", "unclosed `--main` block: missing `--end`")
                         }
                         (Closer::Brace, _) => ("E0109", "unclosed function body: missing `}`"),
+                        (Closer::Block, _) => ("E0109", "unclosed block: missing `}`"),
                     };
                     self.errors.push(Diagnostic::new(code, msg, start));
                     return body;
@@ -340,7 +385,7 @@ impl Parser {
                     self.bump();
                     self.recover_line();
                 }
-                TokenKind::End | TokenKind::RBrace => {
+                TokenKind::RBrace => {
                     self.errors.push(self.unexpected("a statement"));
                     self.bump();
                 }
@@ -380,6 +425,16 @@ impl Parser {
         let span = start.to(target.span);
         self.end_of_line()?;
         Ok(RunDirective { target, span })
+    }
+
+    /// `<type> <name> = <expr>` at the top level.
+    fn global(&mut self) -> PResult<GlobalDecl> {
+        let ty = self.ident("a type")?;
+        let name = self.ident("a variable name")?;
+        self.expect(TokenKind::Assign, "`=`")?;
+        let value = self.expr()?;
+        self.end_of_line()?;
+        Ok(GlobalDecl { ty, name, value })
     }
 
     fn function(&mut self) -> PResult<FunctionDecl> {
@@ -422,8 +477,115 @@ impl Parser {
         })
     }
 
+    /// `{ … }` after `if`, `else`, `while` or `for`.
+    fn brace_block(&mut self, keyword: &str, start: Span) -> PResult<Vec<Stmt>> {
+        if *self.peek() != TokenKind::LBrace {
+            return Err(self.unexpected("`{`").with_help(format!(
+                "the body of `{keyword}` must be a block in braces, e.g. `{keyword} … {{ … }}`"
+            )));
+        }
+        self.bump();
+        Ok(self.block(Closer::Block, start, false))
+    }
+
+    /// Whether an `else` follows (possibly on the next line).
+    fn else_follows(&mut self) -> bool {
+        let mut i = self.pos;
+        while self.tokens[i].kind == TokenKind::Newline {
+            i += 1;
+        }
+        if self.tokens[i].kind == TokenKind::Else {
+            self.pos = i;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn if_stmt(&mut self) -> PResult<Stmt> {
+        let span = self.bump().span; // if
+        let cond = self.expr()?;
+        let then_body = self.brace_block("if", span)?;
+        let else_body = if self.else_follows() {
+            let else_span = self.bump().span;
+            if *self.peek() == TokenKind::If {
+                Some(vec![self.if_stmt()?])
+            } else {
+                Some(self.brace_block("else", else_span)?)
+            }
+        } else {
+            None
+        };
+        Ok(Stmt::If {
+            cond,
+            then_body,
+            else_body,
+            span,
+        })
+    }
+
+    fn for_stmt(&mut self) -> PResult<Stmt> {
+        let span = self.bump().span; // for
+        let var = self.ident("a loop variable name")?;
+        self.expect(TokenKind::In, "`in`")?;
+        let start = self.expr()?;
+        let inclusive = match self.peek() {
+            TokenKind::DotDot => false,
+            TokenKind::DotDotEq => true,
+            _ => {
+                return Err(self.unexpected("`..` or `..=`").with_help(
+                    "`for` loops over an integer range: `for i in 0..10` (end excluded) or `for i in 1..=10` (end included)",
+                ));
+            }
+        };
+        self.bump();
+        let end = self.expr()?;
+        let body = self.brace_block("for", span)?;
+        Ok(Stmt::For {
+            var,
+            start,
+            end,
+            inclusive,
+            body,
+            span,
+        })
+    }
+
     fn stmt(&mut self) -> PResult<Stmt> {
+        let compound = |k: &TokenKind| match k {
+            TokenKind::PlusAssign => Some(BinOp::Add),
+            TokenKind::MinusAssign => Some(BinOp::Sub),
+            TokenKind::StarAssign => Some(BinOp::Mul),
+            TokenKind::SlashAssign => Some(BinOp::Div),
+            TokenKind::PercentAssign => Some(BinOp::Rem),
+            _ => None,
+        };
         let stmt = match (self.peek(), self.peek_at(1)) {
+            (TokenKind::If, _) => self.if_stmt()?,
+            (TokenKind::While, _) => {
+                let span = self.bump().span;
+                let cond = self.expr()?;
+                let body = self.brace_block("while", span)?;
+                Stmt::While { cond, body, span }
+            }
+            (TokenKind::For, _) => self.for_stmt()?,
+            (TokenKind::Break, _) => Stmt::Break(self.bump().span),
+            (TokenKind::Continue, _) => Stmt::Continue(self.bump().span),
+            (TokenKind::Else, _) => {
+                return Err(Diagnostic::new(
+                    "E0111",
+                    "`else` without a matching `if`",
+                    self.span(),
+                )
+                .with_help("`else` must directly follow the `}` of an `if` block"));
+            }
+            (TokenKind::Ident(_), k) if compound(k).is_some() => {
+                let op = compound(k);
+                let name = self.ident("a variable name")?;
+                self.bump();
+                let value = self.expr()?;
+                Stmt::Assign { name, op, value }
+            }
             (TokenKind::Return, _) => {
                 let span = self.bump().span;
                 let value = if matches!(
@@ -447,7 +609,11 @@ impl Parser {
                 let name = self.ident("a variable name")?;
                 self.bump();
                 let value = self.expr()?;
-                Stmt::Assign { name, value }
+                Stmt::Assign {
+                    name,
+                    op: None,
+                    value,
+                }
             }
             _ => Stmt::Expr(self.expr()?),
         };
@@ -458,6 +624,56 @@ impl Parser {
     }
 
     fn expr(&mut self) -> PResult<Expr> {
+        let mut lhs = self.and()?;
+        while *self.peek() == TokenKind::OrOr {
+            self.bump();
+            let rhs = self.and()?;
+            lhs = binary(BinOp::Or, lhs, rhs);
+        }
+        Ok(lhs)
+    }
+
+    fn and(&mut self) -> PResult<Expr> {
+        let mut lhs = self.comparison()?;
+        while *self.peek() == TokenKind::AndAnd {
+            self.bump();
+            let rhs = self.comparison()?;
+            lhs = binary(BinOp::And, lhs, rhs);
+        }
+        Ok(lhs)
+    }
+
+    fn comparison_op(&self) -> Option<BinOp> {
+        Some(match self.peek() {
+            TokenKind::EqEq => BinOp::Eq,
+            TokenKind::NotEq => BinOp::Ne,
+            TokenKind::Lt => BinOp::Lt,
+            TokenKind::Le => BinOp::Le,
+            TokenKind::Gt => BinOp::Gt,
+            TokenKind::Ge => BinOp::Ge,
+            _ => return None,
+        })
+    }
+
+    fn comparison(&mut self) -> PResult<Expr> {
+        let lhs = self.sum()?;
+        let Some(op) = self.comparison_op() else {
+            return Ok(lhs);
+        };
+        self.bump();
+        let rhs = self.sum()?;
+        if self.comparison_op().is_some() {
+            return Err(Diagnostic::new(
+                "E0110",
+                "comparison operators cannot be chained",
+                self.span(),
+            )
+            .with_help("split the comparison with `&&`, e.g. `a < b && b < c`"));
+        }
+        Ok(binary(op, lhs, rhs))
+    }
+
+    fn sum(&mut self) -> PResult<Expr> {
         let mut lhs = self.term()?;
         loop {
             let op = match self.peek() {
@@ -477,6 +693,7 @@ impl Parser {
             let op = match self.peek() {
                 TokenKind::Star => BinOp::Mul,
                 TokenKind::Slash => BinOp::Div,
+                TokenKind::Percent => BinOp::Rem,
                 _ => return Ok(lhs),
             };
             self.bump();
@@ -486,16 +703,20 @@ impl Parser {
     }
 
     fn unary(&mut self) -> PResult<Expr> {
-        if *self.peek() == TokenKind::Minus {
-            let start = self.bump().span;
-            let inner = self.unary()?;
-            let span = start.to(inner.span);
-            return Ok(Expr {
-                kind: ExprKind::Neg(Box::new(inner)),
-                span,
-            });
-        }
-        self.primary()
+        let neg = match self.peek() {
+            TokenKind::Minus => true,
+            TokenKind::Not => false,
+            _ => return self.primary(),
+        };
+        let start = self.bump().span;
+        let inner = Box::new(self.unary()?);
+        let span = start.to(inner.span);
+        let kind = if neg {
+            ExprKind::Neg(inner)
+        } else {
+            ExprKind::Not(inner)
+        };
+        Ok(Expr { kind, span })
     }
 
     fn args(&mut self) -> PResult<(Vec<Expr>, Token)> {
@@ -522,6 +743,14 @@ impl Parser {
                 self.bump();
                 Ok(Expr {
                     kind: ExprKind::Int(v),
+                    span,
+                })
+            }
+            TokenKind::True | TokenKind::False => {
+                let value = *self.peek() == TokenKind::True;
+                self.bump();
+                Ok(Expr {
+                    kind: ExprKind::Bool(value),
                     span,
                 })
             }
@@ -778,6 +1007,147 @@ mod tests {
         assert_eq!((e[0].code, e[0].span.line), ("E0105", 4));
         let e = parse_src("--main\n--end\n--end\n").unwrap_err();
         assert_eq!(e[0].code, "E0101");
+    }
+
+    // ───────────── v0.0.3 ─────────────
+
+    fn main_body(src: &str) -> Vec<Stmt> {
+        parse_src(&format!("--main\n{src}\n--end\n"))
+            .unwrap_or_else(|e| panic!("{e:?}"))
+            .body
+    }
+
+    #[test]
+    fn operator_precedence_v003() {
+        // a || b && c == d + e * f  =>  Or(a, And(b, Eq(c, Add(d, Mul(e, f)))))
+        match body_expr("f(a || b && c == d + e * f % g)") {
+            ExprKind::FnCall { args, .. } => match &args[0].kind {
+                ExprKind::Binary {
+                    op: BinOp::Or, rhs, ..
+                } => match &rhs.kind {
+                    ExprKind::Binary {
+                        op: BinOp::And,
+                        rhs,
+                        ..
+                    } => match &rhs.kind {
+                        ExprKind::Binary {
+                            op: BinOp::Eq, rhs, ..
+                        } => match &rhs.kind {
+                            ExprKind::Binary {
+                                op: BinOp::Add,
+                                rhs,
+                                ..
+                            } => {
+                                assert!(matches!(rhs.kind, ExprKind::Binary { op: BinOp::Rem, .. }))
+                            }
+                            other => panic!("{other:?}"),
+                        },
+                        other => panic!("{other:?}"),
+                    },
+                    other => panic!("{other:?}"),
+                },
+                other => panic!("{other:?}"),
+            },
+            other => panic!("{other:?}"),
+        }
+        assert!(
+            matches!(body_expr("f(!a == b)"), ExprKind::FnCall { args, .. }
+            if matches!(&args[0].kind, ExprKind::Binary { op: BinOp::Eq, lhs, .. } if matches!(lhs.kind, ExprKind::Not(_))))
+        );
+        assert!(
+            matches!(body_expr("f(true)"), ExprKind::FnCall { args, .. } if args[0].kind == ExprKind::Bool(true))
+        );
+        let e = parse_src("--main\nbool b = 1 < 2 < 3\n--end\n").unwrap_err();
+        assert_eq!((e[0].code, e[0].span.col), ("E0110", 16));
+    }
+
+    #[test]
+    fn if_else_chain() {
+        let body = main_body(
+            "if a >= 90 {\n  f(1)\n} else if a >= 60 {\n  f(2)\n}\nelse {\n  f(3)\n}\nf(4)",
+        );
+        assert_eq!(body.len(), 2);
+        let Stmt::If {
+            then_body,
+            else_body: Some(else_body),
+            ..
+        } = &body[0]
+        else {
+            panic!("{body:?}")
+        };
+        assert_eq!(then_body.len(), 1);
+        let Stmt::If {
+            else_body: Some(last),
+            ..
+        } = &else_body[0]
+        else {
+            panic!()
+        };
+        assert_eq!(last.len(), 1);
+        // nested if without else
+        let body = main_body("if a {\n  if b {\n    f(1)\n  }\n}");
+        assert!(
+            matches!(&body[0], Stmt::If { then_body, else_body: None, .. } if matches!(then_body[0], Stmt::If { .. }))
+        );
+    }
+
+    #[test]
+    fn loops_and_assignments() {
+        let body = main_body(
+            "while i < 10 {\n  i += 1\n  if i == 5 {\n    continue\n  }\n  break\n}\n\
+             for k in 0..n {\n}\nfor k in 1..=f(2) {\n  x %= 3\n}",
+        );
+        let Stmt::While { body: w, .. } = &body[0] else {
+            panic!()
+        };
+        assert!(matches!(
+            &w[0],
+            Stmt::Assign {
+                op: Some(BinOp::Add),
+                ..
+            }
+        ));
+        assert!(matches!(w[2], Stmt::Break(_)));
+        assert!(matches!(&body[1], Stmt::For { var, inclusive: false, .. } if var.name == "k"));
+        assert!(
+            matches!(&body[2], Stmt::For { inclusive: true, end, body, .. }
+            if matches!(end.kind, ExprKind::FnCall { .. }) && matches!(&body[0], Stmt::Assign { op: Some(BinOp::Rem), .. }))
+        );
+        for (src, op) in [
+            ("x -= 1", BinOp::Sub),
+            ("x *= 2", BinOp::Mul),
+            ("x /= 2", BinOp::Div),
+        ] {
+            assert!(matches!(&main_body(src)[0], Stmt::Assign { op: Some(o), .. } if *o == op));
+        }
+    }
+
+    #[test]
+    fn globals_at_top_level() {
+        let p = parse_src("int counter = 0\nbool on = true\nf {\n}\nstring s = \"x\"\n--run f\n")
+            .unwrap();
+        let names: Vec<&str> = p.globals.iter().map(|g| g.name.name.as_str()).collect();
+        assert_eq!(names, vec!["counter", "on", "s"]);
+        assert_eq!(p.functions.len(), 1);
+        // other statements are still not allowed at the top level
+        let e = parse_src("if true {\n}\n--main\n--end\n").unwrap_err();
+        assert_eq!(e[0].code, "E0104");
+    }
+
+    #[test]
+    fn control_flow_syntax_errors() {
+        let e = parse_src("--main\nif x\n  f()\n--end\n").unwrap_err();
+        assert_eq!(e[0].code, "E0101");
+        assert!(e[0].help.as_deref().unwrap().contains("braces"));
+        let e = parse_src("--main\nelse {\n}\n--end\n").unwrap_err();
+        assert_eq!(e[0].code, "E0111");
+        let e = parse_src("--main\nfor i in 10 {\n}\n--end\n").unwrap_err();
+        assert_eq!(e[0].code, "E0101");
+        assert!(e[0].help.as_deref().unwrap().contains("0..10"));
+        // an unclosed `{` inside --main: one clear error, and `--end` still closes --main
+        let e = parse_src("--main\nwhile x {\n  f()\n--end\n").unwrap_err();
+        assert_eq!(e.len(), 1);
+        assert_eq!((e[0].code, e[0].span.line), ("E0109", 2));
     }
 
     #[test]

@@ -12,8 +12,8 @@ use std::str::FromStr;
 
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{
-    AbiParam, Function, GlobalValueData, InstBuilder, Signature, TrapCode, UserFuncName, Value,
-    types,
+    AbiParam, Block, Function, GlobalValue, GlobalValueData, InstBuilder, Signature, TrapCode,
+    UserFuncName, Value, types,
 };
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_codegen::{Context, isa};
@@ -22,7 +22,7 @@ use cranelift_module::{DataDescription, DataId, FuncId, Linkage, Module, default
 use cranelift_object::{ObjectBuilder, ObjectModule};
 use target_lexicon::Triple;
 
-use crate::ir::{Inst, IrBinOp, IrModule, IrType, VReg};
+use crate::ir::{GlobalInit, Inst, IrBinOp, IrCmp, IrGlobal, IrModule, IrType, VReg};
 use crate::target::{Arch, Os, Target};
 
 use runtime::Rt;
@@ -69,6 +69,7 @@ impl OptLevel {
 const STDOUT: i64 = 1;
 const STDERR: i64 = 2;
 const DIV_ZERO_MSG: &[u8] = b"runX runtime error: division by zero\n";
+const REM_ZERO_MSG: &[u8] = b"runX runtime error: remainder by zero\n";
 
 pub(crate) struct Gen {
     module: ObjectModule,
@@ -184,10 +185,11 @@ impl Gen {
     }
 }
 
-/// 把 runX 型別攤平成 Cranelift 型別（string = 指標 + 長度）。
+/// 把 runX 型別攤平成 Cranelift 型別（bool = 8 位元整數，string = 指標 + 長度）。
 fn flat(t: IrType) -> &'static [types::Type] {
     match t {
         IrType::I64 => &[types::I64],
+        IrType::Bool => &[types::I8],
         IrType::Str => &[types::I64, types::I64],
     }
 }
@@ -207,11 +209,13 @@ struct BodyCx<'a> {
     rt: Rt,
     funcs: &'a [FuncId],
     strings: &'a [DataId],
+    globals: &'a [DataId],
     ir: &'a IrModule,
 }
 
 impl BodyCx<'_> {
-    /// 產生一段指令序列。`params` 為函數參數（已攤平）；回傳是否已經以 return 結束。
+    /// 產生一個函數（或進入點）的本體。`params` 為函數參數（已攤平）；
+    /// 回傳控制流程是否已經在最後離開（return），也就是不會再往下執行。
     fn lower(
         &self,
         b: &mut FunctionBuilder,
@@ -221,8 +225,8 @@ impl BodyCx<'_> {
         params: &[Value],
         insts: &[Inst],
     ) -> bool {
-        let i64t = types::I64;
-        // 每個 local 對應 1 個（int）或 2 個（string：指標、長度）Cranelift 變數。
+        // 每個 local 對應 1 個（int、bool）或 2 個（string：指標、長度）Cranelift 變數。
+        // Cranelift 的 SSA 建構器會在 if / while / for 的匯合點自動插入區塊參數（phi）。
         let mut param_vals = params.iter().copied();
         let vars: Vec<Vec<Variable>> = locals
             .iter()
@@ -230,12 +234,12 @@ impl BodyCx<'_> {
             .map(|(i, t)| {
                 flat(*t)
                     .iter()
-                    .map(|_| {
-                        let v = b.declare_var(i64t);
+                    .map(|ty| {
+                        let v = b.declare_var(*ty);
                         let init = if i < n_params {
                             param_vals.next().expect("parameter count matches")
                         } else {
-                            b.ins().iconst(i64t, 0)
+                            b.ins().iconst(*ty, 0)
                         };
                         b.def_var(v, init);
                         v
@@ -243,114 +247,348 @@ impl BodyCx<'_> {
                     .collect()
             })
             .collect();
-        let mut regs: HashMap<VReg, Vec<Value>> = HashMap::new();
-        let rt = self.rt;
+        let mut st = FnState {
+            cx: *self,
+            vars,
+            regs: HashMap::new(),
+            loops: Vec::new(),
+            data: HashMap::new(),
+        };
+        st.block(b, m, insts)
+    }
+}
 
+/// Code generation state of one function.
+struct FnState<'a> {
+    cx: BodyCx<'a>,
+    vars: Vec<Vec<Variable>>,
+    regs: HashMap<VReg, Vec<Value>>,
+    /// Innermost loop last: (`continue` target, `break` target).
+    loops: Vec<(Block, Block)>,
+    /// Data symbols already imported into this function.
+    data: HashMap<DataId, GlobalValue>,
+}
+
+impl FnState<'_> {
+    fn addr(&mut self, b: &mut FunctionBuilder, m: &mut ObjectModule, data: DataId) -> Value {
+        let gv = *self
+            .data
+            .entry(data)
+            .or_insert_with(|| m.declare_data_in_func(data, b.func));
+        b.ins().symbol_value(types::I64, gv)
+    }
+
+    fn val(&self, r: &VReg) -> Value {
+        self.regs[r][0]
+    }
+
+    /// Lower a list of instructions; returns `true` when control has left
+    /// (return / break / continue) and nothing after it can run.
+    fn block(&mut self, b: &mut FunctionBuilder, m: &mut ObjectModule, insts: &[Inst]) -> bool {
         for inst in insts {
-            match inst {
-                Inst::ConstI64 { dst, value } => {
-                    let v = b.ins().iconst(i64t, *value);
-                    regs.insert(*dst, vec![v]);
+            if self.inst(b, m, inst) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Division or remainder with the run-time zero check.
+    fn div_rem(
+        &mut self,
+        b: &mut FunctionBuilder,
+        m: &mut ObjectModule,
+        rem: bool,
+        l: Value,
+        r: Value,
+    ) -> Value {
+        let i64t = types::I64;
+        let rt = self.cx.rt;
+        // 除以 0：輸出錯誤並以結束碼 1 離開。
+        let fail = b.create_block();
+        let ok = b.create_block();
+        b.ins().brif(r, ok, &[], fail, &[]);
+        b.switch_to_block(fail);
+        let (msg, len) = if rem {
+            (rt.rem_msg.expect("remainder message"), REM_ZERO_MSG.len())
+        } else {
+            (rt.div_msg.expect("division message"), DIV_ZERO_MSG.len())
+        };
+        rt.write_data(b, m, STDERR, msg, len);
+        let code = b.ins().iconst(types::I32, 1);
+        rt.exit(b, m, code);
+        b.switch_to_block(ok);
+        // i64 最小值 / -1 會溢位而觸發硬體例外，改以環繞（wrapping）結果處理：
+        // MIN / -1 = MIN（即 -l），MIN % -1 = 0（任何數 % 1 也是 0）。
+        let is_m1 = b.ins().icmp_imm_s(IntCC::Equal, r, -1);
+        let one = b.ins().iconst(i64t, 1);
+        let safe_r = b.ins().select(is_m1, one, r);
+        if rem {
+            b.ins().srem(l, safe_r)
+        } else {
+            let q = b.ins().sdiv(l, safe_r);
+            let neg = b.ins().ineg(l);
+            b.ins().select(is_m1, neg, q)
+        }
+    }
+
+    fn inst(&mut self, b: &mut FunctionBuilder, m: &mut ObjectModule, inst: &Inst) -> bool {
+        let i64t = types::I64;
+        let rt = self.cx.rt;
+        match inst {
+            Inst::ConstI64 { dst, value } => {
+                let v = b.ins().iconst(i64t, *value);
+                self.regs.insert(*dst, vec![v]);
+            }
+            Inst::ConstBool { dst, value } => {
+                let v = b.ins().iconst(types::I8, *value as i64);
+                self.regs.insert(*dst, vec![v]);
+            }
+            Inst::ConstStr { dst, id } => {
+                let ptr = self.addr(b, m, self.cx.strings[*id]);
+                let len = b.ins().iconst(i64t, self.cx.ir.strings[*id].len() as i64);
+                self.regs.insert(*dst, vec![ptr, len]);
+            }
+            Inst::LoadLocal { dst, local } => {
+                let vals = self.vars[*local].iter().map(|v| b.use_var(*v)).collect();
+                self.regs.insert(*dst, vals);
+            }
+            Inst::StoreLocal { local, src } => {
+                for (var, val) in self.vars[*local].iter().zip(&self.regs[src]) {
+                    b.def_var(*var, *val);
                 }
-                Inst::ConstStr { dst, id } => {
-                    let gv = m.declare_data_in_func(self.strings[*id], b.func);
-                    let ptr = b.ins().symbol_value(i64t, gv);
-                    let len = b.ins().iconst(i64t, self.ir.strings[*id].len() as i64);
-                    regs.insert(*dst, vec![ptr, len]);
+            }
+            Inst::LoadGlobal { dst, global } => {
+                let addr = self.addr(b, m, self.cx.globals[*global]);
+                let ty = self.cx.ir.globals[*global].ty;
+                let vals = flat(ty)
+                    .iter()
+                    .enumerate()
+                    .map(|(i, t)| b.ins().load(*t, runtime::flags(), addr, 8 * i as i32))
+                    .collect();
+                self.regs.insert(*dst, vals);
+            }
+            Inst::StoreGlobal { global, src } => {
+                let addr = self.addr(b, m, self.cx.globals[*global]);
+                for (i, v) in self.regs[src].clone().into_iter().enumerate() {
+                    b.ins().store(runtime::flags(), v, addr, 8 * i as i32);
                 }
-                Inst::LoadLocal { dst, local } => {
-                    let vals = vars[*local].iter().map(|v| b.use_var(*v)).collect();
-                    regs.insert(*dst, vals);
+            }
+            Inst::Bin { dst, op, lhs, rhs } => {
+                let (l, r) = (self.val(lhs), self.val(rhs));
+                let v = match op {
+                    IrBinOp::Add => b.ins().iadd(l, r),
+                    IrBinOp::Sub => b.ins().isub(l, r),
+                    IrBinOp::Mul => b.ins().imul(l, r),
+                    IrBinOp::Div => self.div_rem(b, m, false, l, r),
+                    IrBinOp::Rem => self.div_rem(b, m, true, l, r),
+                };
+                self.regs.insert(*dst, vec![v]);
+            }
+            Inst::Neg { dst, src } => {
+                let v = b.ins().ineg(self.val(src));
+                self.regs.insert(*dst, vec![v]);
+            }
+            Inst::Not { dst, src } => {
+                let v = b.ins().icmp_imm_s(IntCC::Equal, self.val(src), 0);
+                self.regs.insert(*dst, vec![v]);
+            }
+            Inst::Cmp { dst, op, lhs, rhs } => {
+                let cc = match op {
+                    IrCmp::Eq => IntCC::Equal,
+                    IrCmp::Ne => IntCC::NotEqual,
+                    IrCmp::Lt => IntCC::SignedLessThan,
+                    IrCmp::Le => IntCC::SignedLessThanOrEqual,
+                    IrCmp::Gt => IntCC::SignedGreaterThan,
+                    IrCmp::Ge => IntCC::SignedGreaterThanOrEqual,
+                };
+                let v = b.ins().icmp(cc, self.val(lhs), self.val(rhs));
+                self.regs.insert(*dst, vec![v]);
+            }
+            Inst::StrEq { dst, lhs, rhs } => {
+                let mut args = self.regs[lhs].clone();
+                args.extend(self.regs[rhs].iter().copied());
+                let f = m.declare_func_in_func(rt.str_eq.expect("str_eq"), b.func);
+                let call = b.ins().call(f, &args);
+                self.regs.insert(*dst, vec![b.inst_results(call)[0]]);
+            }
+            Inst::Select {
+                dst,
+                cond,
+                if_true,
+                if_false,
+            } => {
+                let c = self.val(cond);
+                let vals = self.regs[if_true]
+                    .clone()
+                    .into_iter()
+                    .zip(self.regs[if_false].clone())
+                    .map(|(t, f)| b.ins().select(c, t, f))
+                    .collect();
+                self.regs.insert(*dst, vals);
+            }
+            Inst::WriteStr { src, newline } => {
+                let (ptr, len) = (self.regs[src][0], self.regs[src][1]);
+                let fd = b.ins().iconst(i64t, STDOUT);
+                let f = m.declare_func_in_func(rt.write_all.expect("write_all"), b.func);
+                b.ins().call(f, &[fd, ptr, len]);
+                if *newline {
+                    rt.write_data(b, m, STDOUT, rt.newline.expect("newline"), 1);
                 }
-                Inst::StoreLocal { local, src } => {
-                    for (var, val) in vars[*local].iter().zip(&regs[src]) {
-                        b.def_var(*var, *val);
+            }
+            Inst::WriteI64 { src, newline } => {
+                let nl = b.ins().iconst(i64t, *newline as i64);
+                let f = m.declare_func_in_func(rt.print_i64.expect("print_i64"), b.func);
+                b.ins().call(f, &[self.val(src), nl]);
+            }
+            Inst::StrLen { dst, src } => {
+                self.regs.insert(*dst, vec![self.regs[src][1]]);
+            }
+            Inst::Call { dst, func, args } => {
+                let argv: Vec<Value> = args.iter().flat_map(|a| self.regs[a].clone()).collect();
+                let f = m.declare_func_in_func(self.cx.funcs[*func], b.func);
+                let call = b.ins().call(f, &argv);
+                if let Some(d) = dst {
+                    self.regs.insert(*d, b.inst_results(call).to_vec());
+                }
+            }
+            Inst::Ret { src } => {
+                let vals: Vec<Value> = src.map(|s| self.regs[&s].clone()).unwrap_or_default();
+                b.ins().return_(&vals);
+                return true;
+            }
+            Inst::Shell { dst, cmd } => {
+                let (ptr, len) = (self.regs[cmd][0], self.regs[cmd][1]);
+                let f = m.declare_func_in_func(rt.shell.expect("shell"), b.func);
+                let call = b.ins().call(f, &[ptr, len]);
+                self.regs.insert(*dst, vec![b.inst_results(call)[0]]);
+            }
+            Inst::ExitOnFailure { status } => {
+                let s = self.val(status);
+                let fail = b.create_block();
+                let ok = b.create_block();
+                b.ins().brif(s, fail, &[], ok, &[]);
+                b.switch_to_block(fail);
+                // 啟動失敗（-1）依 Shell 慣例以 127 結束；其餘直接傳遞子程序的結束碼。
+                let neg = b.ins().icmp_imm_s(IntCC::SignedLessThan, s, 0);
+                let c127 = b.ins().iconst(i64t, 127);
+                let code = b.ins().select(neg, c127, s);
+                let code = b.ins().ireduce(types::I32, code);
+                rt.exit(b, m, code);
+                b.switch_to_block(ok);
+            }
+            Inst::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                let then_b = b.create_block();
+                let else_b = b.create_block();
+                b.ins().brif(self.val(cond), then_b, &[], else_b, &[]);
+                let mut merge = None;
+                for (blk, body) in [(then_b, then_body), (else_b, else_body)] {
+                    b.switch_to_block(blk);
+                    if !self.block(b, m, body) {
+                        let mg = *merge.get_or_insert_with(|| b.create_block());
+                        b.ins().jump(mg, &[]);
                     }
                 }
-                Inst::Bin { dst, op, lhs, rhs } => {
-                    let (l, r) = (regs[lhs][0], regs[rhs][0]);
-                    let v = match op {
-                        IrBinOp::Add => b.ins().iadd(l, r),
-                        IrBinOp::Sub => b.ins().isub(l, r),
-                        IrBinOp::Mul => b.ins().imul(l, r),
-                        IrBinOp::Div => {
-                            // 除以 0：輸出錯誤並以結束碼 1 離開。
-                            let fail = b.create_block();
-                            let ok = b.create_block();
-                            b.ins().brif(r, ok, &[], fail, &[]);
-                            b.switch_to_block(fail);
-                            let msg = rt
-                                .div_msg
-                                .expect("division message is emitted when division is used");
-                            rt.write_data(b, m, STDERR, msg, DIV_ZERO_MSG.len());
-                            let code = b.ins().iconst(types::I32, 1);
-                            rt.exit(b, m, code);
-                            b.switch_to_block(ok);
-                            // i64 最小值 / -1 會溢位而觸發硬體例外，改以環繞（wrapping）結果處理。
-                            let is_m1 = b.ins().icmp_imm_s(IntCC::Equal, r, -1);
-                            let one = b.ins().iconst(i64t, 1);
-                            let safe_r = b.ins().select(is_m1, one, r);
-                            let q = b.ins().sdiv(l, safe_r);
-                            let neg = b.ins().ineg(l);
-                            b.ins().select(is_m1, neg, q)
-                        }
-                    };
-                    regs.insert(*dst, vec![v]);
+                match merge {
+                    Some(mg) => b.switch_to_block(mg),
+                    // Every branch left (return / break / continue): nothing follows.
+                    None => return true,
                 }
-                Inst::Neg { dst, src } => {
-                    let v = b.ins().ineg(regs[src][0]);
-                    regs.insert(*dst, vec![v]);
-                }
-                Inst::WriteStr { src, newline } => {
-                    let (ptr, len) = (regs[src][0], regs[src][1]);
-                    let fd = b.ins().iconst(i64t, STDOUT);
-                    let f = m.declare_func_in_func(rt.write_all.expect("write_all"), b.func);
-                    b.ins().call(f, &[fd, ptr, len]);
-                    if *newline {
-                        rt.write_data(b, m, STDOUT, rt.newline.expect("newline"), 1);
+            }
+            Inst::While {
+                cond_body,
+                cond,
+                body,
+            } => {
+                let header = b.create_block();
+                let body_b = b.create_block();
+                let exit = b.create_block();
+                b.ins().jump(header, &[]);
+                // The condition is recomputed at the top of every iteration.
+                b.switch_to_block(header);
+                self.block(b, m, cond_body);
+                match cond {
+                    Some(c) => {
+                        b.ins().brif(self.val(c), body_b, &[], exit, &[]);
+                    }
+                    None => {
+                        b.ins().jump(body_b, &[]);
                     }
                 }
-                Inst::WriteI64 { src, newline } => {
-                    let nl = b.ins().iconst(i64t, *newline as i64);
-                    let f = m.declare_func_in_func(rt.print_i64.expect("print_i64"), b.func);
-                    b.ins().call(f, &[regs[src][0], nl]);
+                b.switch_to_block(body_b);
+                self.loops.push((header, exit));
+                if !self.block(b, m, body) {
+                    b.ins().jump(header, &[]);
                 }
-                Inst::StrLen { dst, src } => {
-                    regs.insert(*dst, vec![regs[src][1]]);
+                self.loops.pop();
+                b.switch_to_block(exit);
+            }
+            Inst::For {
+                var,
+                start,
+                end,
+                inclusive,
+                body,
+            } => {
+                // start / end were evaluated once, before the loop.
+                let (s, e) = (self.val(start), self.val(end));
+                let counter = self.vars[*var][0];
+                let body_b = b.create_block();
+                let latch = b.create_block();
+                let exit = b.create_block();
+                let cc = if *inclusive {
+                    IntCC::SignedLessThanOrEqual
+                } else {
+                    IntCC::SignedLessThan
+                };
+                let enter = b.ins().icmp(cc, s, e);
+                b.def_var(counter, s);
+                b.ins().brif(enter, body_b, &[], exit, &[]);
+
+                b.switch_to_block(body_b);
+                self.loops.push((latch, exit));
+                if !self.block(b, m, body) {
+                    b.ins().jump(latch, &[]);
                 }
-                Inst::Call { dst, func, args } => {
-                    let argv: Vec<Value> = args.iter().flat_map(|a| regs[a].clone()).collect();
-                    let f = m.declare_func_in_func(self.funcs[*func], b.func);
-                    let call = b.ins().call(f, &argv);
-                    if let Some(d) = dst {
-                        regs.insert(*d, b.inst_results(call).to_vec());
-                    }
+                self.loops.pop();
+
+                // `continue` lands here. The counter is compared before it is
+                // incremented, so `..=i64::MAX` ends without overflowing.
+                b.switch_to_block(latch);
+                let i = b.use_var(counter);
+                if *inclusive {
+                    let step = b.create_block();
+                    let done = b.ins().icmp(IntCC::Equal, i, e);
+                    b.ins().brif(done, exit, &[], step, &[]);
+                    b.switch_to_block(step);
+                    let next = b.ins().iadd_imm_s(i, 1);
+                    b.def_var(counter, next);
+                    b.ins().jump(body_b, &[]);
+                } else {
+                    // i < end, so i + 1 <= i64::MAX.
+                    let next = b.ins().iadd_imm_s(i, 1);
+                    b.def_var(counter, next);
+                    let more = b.ins().icmp(IntCC::SignedLessThan, next, e);
+                    b.ins().brif(more, body_b, &[], exit, &[]);
                 }
-                Inst::Ret { src } => {
-                    let vals: Vec<Value> = src.map(|s| regs[&s].clone()).unwrap_or_default();
-                    b.ins().return_(&vals);
-                    return true;
-                }
-                Inst::Shell { dst, cmd } => {
-                    let (ptr, len) = (regs[cmd][0], regs[cmd][1]);
-                    let f = m.declare_func_in_func(rt.shell.expect("shell"), b.func);
-                    let call = b.ins().call(f, &[ptr, len]);
-                    regs.insert(*dst, vec![b.inst_results(call)[0]]);
-                }
-                Inst::ExitOnFailure { status } => {
-                    let s = regs[status][0];
-                    let fail = b.create_block();
-                    let ok = b.create_block();
-                    b.ins().brif(s, fail, &[], ok, &[]);
-                    b.switch_to_block(fail);
-                    // 啟動失敗（-1）依 Shell 慣例以 127 結束；其餘直接傳遞子程序的結束碼。
-                    let neg = b.ins().icmp_imm_s(IntCC::SignedLessThan, s, 0);
-                    let c127 = b.ins().iconst(i64t, 127);
-                    let code = b.ins().select(neg, c127, s);
-                    let code = b.ins().ireduce(types::I32, code);
-                    rt.exit(b, m, code);
-                    b.switch_to_block(ok);
-                }
+                b.switch_to_block(exit);
+            }
+            Inst::Break => {
+                let (_, brk) = *self.loops.last().expect("type checking: break in a loop");
+                b.ins().jump(brk, &[]);
+                return true;
+            }
+            Inst::Continue => {
+                let (cont, _) = *self
+                    .loops
+                    .last()
+                    .expect("type checking: continue in a loop");
+                b.ins().jump(cont, &[]);
+                return true;
             }
         }
         false
@@ -364,6 +602,8 @@ pub(crate) struct Uses {
     pub newline: bool,
     pub write_i64: bool,
     pub div: bool,
+    pub rem: bool,
+    pub str_eq: bool,
     pub shell: bool,
     pub exit_on_failure: bool,
 }
@@ -381,6 +621,10 @@ impl Uses {
                 Inst::Bin {
                     op: IrBinOp::Div, ..
                 } => u.div = true,
+                Inst::Bin {
+                    op: IrBinOp::Rem, ..
+                } => u.rem = true,
+                Inst::StrEq { .. } => u.str_eq = true,
                 Inst::Shell { .. } => u.shell = true,
                 Inst::ExitOnFailure { .. } => u.exit_on_failure = true,
                 _ => {}
@@ -390,11 +634,44 @@ impl Uses {
     }
 
     pub fn write_all(&self) -> bool {
-        self.write_str || self.write_i64 || self.div || self.shell
+        self.write_str || self.write_i64 || self.div || self.rem || self.shell
     }
 
     pub fn exit(&self) -> bool {
-        self.div || self.exit_on_failure
+        self.div || self.rem || self.exit_on_failure
+    }
+}
+
+impl Gen {
+    /// A writable global variable with its compile-time initial value.
+    fn global_var(
+        &mut self,
+        g: &IrGlobal,
+        strings: &[DataId],
+        ir: &IrModule,
+    ) -> Result<DataId, String> {
+        let id = self
+            .module
+            .declare_anonymous_data(true, false)
+            .map_err(err("failed to declare data"))?;
+        let mut d = DataDescription::new();
+        // x86_64 and ARM64 are both little-endian on every supported OS.
+        match g.init {
+            GlobalInit::I64(v) => d.define(Box::new(v.to_le_bytes())),
+            GlobalInit::Bool(v) => d.define(Box::new([v as u8])),
+            GlobalInit::Str(s) => {
+                let mut bytes = [0u8; 16];
+                bytes[8..].copy_from_slice(&(ir.strings[s].len() as i64).to_le_bytes());
+                d.define(Box::new(bytes));
+                let gv = self.module.declare_data_in_data(strings[s], &mut d);
+                d.write_data_addr(0, gv, 0);
+            }
+        }
+        d.set_align(8);
+        self.module
+            .define_data(id, &d)
+            .map_err(err("failed to define data"))?;
+        Ok(id)
     }
 }
 
@@ -438,6 +715,12 @@ pub fn compile_object(ir: &IrModule, target: Target, opt: OptLevel) -> Result<Ve
         .iter()
         .map(|s| g.data(s))
         .collect::<Result<_, _>>()?;
+    // 全域變數：可寫入的原生資料區，初始值在編譯期就已寫好。
+    let globals: Vec<DataId> = ir
+        .globals
+        .iter()
+        .map(|gl| g.global_var(gl, &strings, ir))
+        .collect::<Result<_, _>>()?;
 
     // 先宣告所有自訂函數（支援前向引用、互相呼叫與遞迴），再逐一定義。
     let mut funcs = Vec::new();
@@ -453,6 +736,7 @@ pub fn compile_object(ir: &IrModule, target: Target, opt: OptLevel) -> Result<Ve
         rt,
         funcs: &funcs,
         strings: &strings,
+        globals: &globals,
         ir,
     };
     for (i, f) in ir.functions.iter().enumerate() {
@@ -462,7 +746,13 @@ pub fn compile_object(ir: &IrModule, target: Target, opt: OptLevel) -> Result<Ve
             b.switch_to_block(entry);
             let params = b.block_params(entry).to_vec();
             if !cx.lower(b, m, &f.locals, f.params.len(), &params, &f.body) {
-                b.ins().return_(&[]);
+                if f.ret.is_none() {
+                    b.ins().return_(&[]);
+                } else {
+                    // The type checker guarantees every path of a non-void function
+                    // returns, so this point is unreachable.
+                    b.ins().trap(TrapCode::unwrap_user(2));
+                }
             }
         })?;
     }
@@ -492,9 +782,10 @@ pub fn compile_object(ir: &IrModule, target: Target, opt: OptLevel) -> Result<Ve
             let addr = b.ins().symbol_value(types::I64, gv);
             b.ins().store(runtime::flags(), envp_val, addr, 0);
         }
-        cx.lower(b, m, &ir.locals, 0, &[], &ir.body);
-        let zero = b.ins().iconst(types::I32, 0);
-        b.ins().return_(&[zero]);
+        if !cx.lower(b, m, &ir.locals, 0, &[], &ir.body) {
+            let zero = b.ins().iconst(types::I32, 0);
+            b.ins().return_(&[zero]);
+        }
     })?;
 
     runtime::entry(&mut g, rt, main)?;
@@ -525,6 +816,12 @@ pub fn describe_runtime(ir: &IrModule) -> String {
     }
     if u.div {
         parts.push("div-by-zero check");
+    }
+    if u.rem {
+        parts.push("rem-by-zero check");
+    }
+    if u.str_eq {
+        parts.push("str_eq");
     }
     if u.shell {
         parts.push("shell");

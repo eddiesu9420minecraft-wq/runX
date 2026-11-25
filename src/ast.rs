@@ -20,6 +20,8 @@ pub struct Program {
     pub inits: Vec<InitDirective>,
     /// 自訂函數（依原始碼順序）
     pub functions: Vec<FunctionDecl>,
+    /// Module-level (global) variables, in source order.
+    pub globals: Vec<GlobalDecl>,
     /// 執行順序：單行 `--run` 指令與 `--main` 區塊的位置，依原始碼順序排列
     pub entry: Vec<EntryItem>,
     /// `--main` … `--end` 區塊（或已淘汰的 `--run` … `--end`）的陳述句
@@ -55,6 +57,14 @@ pub struct FunctionDecl {
     pub span: Span,
 }
 
+/// `<type> <name> = <constant expression>` at the top level.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GlobalDecl {
+    pub ty: Ident,
+    pub name: Ident,
+    pub value: Expr,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Param {
     pub ty: Ident,
@@ -64,13 +74,67 @@ pub struct Param {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Stmt {
     /// `<type> <name> = <expr>`
-    VarDecl { ty: Ident, name: Ident, value: Expr },
-    /// `<name> = <expr>`
-    Assign { name: Ident, value: Expr },
+    VarDecl {
+        ty: Ident,
+        name: Ident,
+        value: Expr,
+    },
+    /// `<name> = <expr>`, or a compound assignment `<name> <op>= <expr>`
+    Assign {
+        name: Ident,
+        /// `Some(op)` for `+=`, `-=`, `*=`, `/=`, `%=`
+        op: Option<BinOp>,
+        value: Expr,
+    },
     /// `return` 或 `return <expr>`
-    Return { value: Option<Expr>, span: Span },
+    Return {
+        value: Option<Expr>,
+        span: Span,
+    },
+    /// `if <cond> { … } else if <cond> { … } else { … }`
+    /// (an `else if` is an `If` statement as the only element of `else_body`)
+    If {
+        cond: Expr,
+        then_body: Vec<Stmt>,
+        else_body: Option<Vec<Stmt>>,
+        span: Span,
+    },
+    /// `while <cond> { … }`
+    While {
+        cond: Expr,
+        body: Vec<Stmt>,
+        span: Span,
+    },
+    /// `for <var> in <start>..<end> { … }` / `..=`
+    For {
+        var: Ident,
+        start: Expr,
+        end: Expr,
+        inclusive: bool,
+        body: Vec<Stmt>,
+        span: Span,
+    },
+    Break(Span),
+    Continue(Span),
     /// 運算式陳述，例如 `io.print(x)`
     Expr(Expr),
+}
+
+impl Stmt {
+    /// Where the statement starts (used for warnings).
+    pub fn span(&self) -> Span {
+        match self {
+            Stmt::VarDecl { ty, .. } => ty.span,
+            Stmt::Assign { name, .. } => name.span,
+            Stmt::Return { span, .. }
+            | Stmt::If { span, .. }
+            | Stmt::While { span, .. }
+            | Stmt::For { span, .. }
+            | Stmt::Break(span)
+            | Stmt::Continue(span) => *span,
+            Stmt::Expr(e) => e.span,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -79,6 +143,18 @@ pub enum BinOp {
     Sub,
     Mul,
     Div,
+    /// `%`: remainder (truncated, the sign follows the dividend)
+    Rem,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    /// `&&` (short-circuit)
+    And,
+    /// `||` (short-circuit)
+    Or,
 }
 
 impl BinOp {
@@ -88,7 +164,34 @@ impl BinOp {
             BinOp::Sub => "-",
             BinOp::Mul => "*",
             BinOp::Div => "/",
+            BinOp::Rem => "%",
+            BinOp::Eq => "==",
+            BinOp::Ne => "!=",
+            BinOp::Lt => "<",
+            BinOp::Le => "<=",
+            BinOp::Gt => ">",
+            BinOp::Ge => ">=",
+            BinOp::And => "&&",
+            BinOp::Or => "||",
         }
+    }
+
+    pub fn is_arithmetic(self) -> bool {
+        matches!(
+            self,
+            BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem
+        )
+    }
+
+    pub fn is_comparison(self) -> bool {
+        matches!(
+            self,
+            BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
+        )
+    }
+
+    pub fn is_logical(self) -> bool {
+        matches!(self, BinOp::And | BinOp::Or)
     }
 }
 
@@ -101,9 +204,12 @@ pub struct Expr {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ExprKind {
     Int(i64),
+    Bool(bool),
     Str(String),
     Var(String),
     Neg(Box<Expr>),
+    /// `!x`
+    Not(Box<Expr>),
     Binary {
         op: BinOp,
         lhs: Box<Expr>,

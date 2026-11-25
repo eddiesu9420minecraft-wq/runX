@@ -1,0 +1,39 @@
+--init using io
+
+int counter = 0
+
+increment {
+    counter += 1
+}
+
+factorial(int n) -> int {
+    if n <= 1 {
+        return 1
+    }
+
+    return n * factorial(n - 1)
+}
+
+--run increment
+
+--main
+    bool enabled = true
+
+    if enabled {
+        io.print("runX v0.0.3")
+    }
+
+    for i in 0..5 {
+        io.print(i)
+    }
+
+    int x = 0
+
+    while x < 3 {
+        x += 1
+    }
+
+    io.print(x)
+    io.print(counter)
+    io.print(factorial(10))
+--end

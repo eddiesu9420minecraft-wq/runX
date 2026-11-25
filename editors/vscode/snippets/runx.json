@@ -26,8 +26,55 @@
   },
   "Function with return value": {
     "prefix": "funcr",
-    "body": ["${1:name}(${2:int a}) -> ${3|int,string|} {", "\t$0", "\treturn ${4:a}", "}"],
+    "body": ["${1:name}(${2:int a}) -> ${3|int,bool,string|} {", "\t$0", "\treturn ${4:a}", "}"],
     "description": "Function with a return value"
+  },
+  "Recursive function": {
+    "prefix": "funcrec",
+    "body": [
+      "${1:factorial}(int ${2:n}) -> int {",
+      "\tif ${2:n} <= ${3:1} {",
+      "\t\treturn ${4:1}",
+      "\t}",
+      "\treturn ${2:n} * ${1:factorial}(${2:n} - 1)",
+      "}"
+    ],
+    "description": "Recursive function with a base case"
+  },
+  "If": {
+    "prefix": "if",
+    "body": ["if ${1:condition} {", "\t$0", "}"],
+    "description": "if block (the condition must be a bool)"
+  },
+  "If / else": {
+    "prefix": "ifelse",
+    "body": ["if ${1:condition} {", "\t$2", "} else {", "\t$0", "}"],
+    "description": "if … else"
+  },
+  "If / else if / else": {
+    "prefix": "ifelif",
+    "body": ["if ${1:condition} {", "\t$2", "} else if ${3:condition} {", "\t$4", "} else {", "\t$0", "}"],
+    "description": "if … else if … else"
+  },
+  "While loop": {
+    "prefix": "while",
+    "body": ["while ${1:condition} {", "\t$0", "}"],
+    "description": "while loop (the condition is checked before every iteration)"
+  },
+  "For loop": {
+    "prefix": "for",
+    "body": ["for ${1:i} in ${2:0}..${3:10} {", "\t$0", "}"],
+    "description": "for loop over start..end (end excluded)"
+  },
+  "For loop (inclusive)": {
+    "prefix": "fori",
+    "body": ["for ${1:i} in ${2:1}..=${3:10} {", "\t$0", "}"],
+    "description": "for loop over start..=end (end included)"
+  },
+  "Global variable": {
+    "prefix": "global",
+    "body": ["${1|int,bool,string|} ${2:name} = ${3:0}"],
+    "description": "Module-level variable (top level; the initial value must be a compile-time constant)"
   },
   "New program": {
     "prefix": "runx",

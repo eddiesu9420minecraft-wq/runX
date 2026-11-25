@@ -1,6 +1,6 @@
 [package]
 name = "runxc"
-version = "0.0.2"
+version = "0.0.3"
 edition = "2024"
 description = "runX 語言的 AOT 原生編譯器"
 license = "MIT"

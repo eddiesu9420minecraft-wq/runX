@@ -49,8 +49,11 @@ pub(crate) struct Rt {
     pub write_all: Option<FuncId>,
     pub print_i64: Option<FuncId>,
     pub shell: Option<FuncId>,
+    /// `__runx_str_eq(p1, l1, p2, l2) -> i8`
+    pub str_eq: Option<FuncId>,
     pub exit_fn: Option<FuncId>,
     pub div_msg: Option<DataId>,
+    pub rem_msg: Option<DataId>,
     pub newline: Option<DataId>,
     /// Linux / macOS：環境變數陣列指標（Shell 需要）
     pub envp: Option<DataId>,
@@ -174,6 +177,9 @@ pub(crate) fn build(g: &mut Gen, uses: Uses) -> Result<Rt, String> {
     if uses.div {
         rt.div_msg = Some(g.data(super::DIV_ZERO_MSG)?);
     }
+    if uses.rem {
+        rt.rem_msg = Some(g.data(super::REM_ZERO_MSG)?);
+    }
     if uses.newline {
         rt.newline = Some(g.data(b"\n")?);
     }
@@ -187,6 +193,9 @@ pub(crate) fn build(g: &mut Gen, uses: Uses) -> Result<Rt, String> {
     }
     if uses.write_i64 {
         rt.print_i64 = Some(define_print_i64(g, rt)?);
+    }
+    if uses.str_eq {
+        rt.str_eq = Some(define_str_eq(g)?);
     }
     if uses.shell {
         rt.shell = Some(match os {
@@ -276,6 +285,58 @@ fn define_write_all(g: &mut Gen, rt: Rt) -> Result<FuncId, String> {
 
         b.switch_to_block(done);
         b.ins().return_(&[]);
+    })?;
+    Ok(id)
+}
+
+/// `__runx_str_eq(p1, l1, p2, l2) -> i8`: byte-wise string equality.
+///
+/// Equal lengths are required first; the bytes are then compared one by one
+/// (the same address with the same length is equal without looking at the bytes).
+fn define_str_eq(g: &mut Gen) -> Result<FuncId, String> {
+    let (i8t, i64t) = (types::I8, types::I64);
+    let sig = g.sig(&[i64t; 4], &[i8t]);
+    let id = g.declare("__runx_str_eq", Linkage::Local, &sig)?;
+    g.define(id, sig, |b, _m| {
+        let entry = b.create_block();
+        let cmp_bytes = b.create_block();
+        let head = b.create_block();
+        let body = b.create_block();
+        let yes = b.create_block();
+        let no = b.create_block();
+        b.append_block_params_for_function_params(entry);
+        b.append_block_param(head, i64t);
+        b.switch_to_block(entry);
+        let p = b.block_params(entry).to_vec();
+        let (p1, l1, p2, l2) = (p[0], p[1], p[2], p[3]);
+        let same_len = b.ins().icmp(IntCC::Equal, l1, l2);
+        b.ins().brif(same_len, cmp_bytes, &[], no, &[]);
+
+        b.switch_to_block(cmp_bytes);
+        let same_ptr = b.ins().icmp(IntCC::Equal, p1, p2);
+        let zero = i64c(b, 0);
+        b.ins().brif(same_ptr, yes, &[], head, &[zero.into()]);
+
+        b.switch_to_block(head);
+        let i = b.block_params(head)[0];
+        let more = b.ins().icmp(IntCC::UnsignedLessThan, i, l1);
+        b.ins().brif(more, body, &[], yes, &[]);
+
+        b.switch_to_block(body);
+        let a1 = b.ins().iadd(p1, i);
+        let a2 = b.ins().iadd(p2, i);
+        let c1 = b.ins().uload8(i64t, flags(), a1, 0);
+        let c2 = b.ins().uload8(i64t, flags(), a2, 0);
+        let eq = b.ins().icmp(IntCC::Equal, c1, c2);
+        let next = b.ins().iadd_imm_s(i, 1);
+        b.ins().brif(eq, head, &[next.into()], no, &[]);
+
+        b.switch_to_block(yes);
+        let one = b.ins().iconst(i8t, 1);
+        b.ins().return_(&[one]);
+        b.switch_to_block(no);
+        let zero8 = b.ins().iconst(i8t, 0);
+        b.ins().return_(&[zero8]);
     })?;
     Ok(id)
 }

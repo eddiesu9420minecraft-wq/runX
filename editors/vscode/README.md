@@ -1,14 +1,15 @@
 # runX Language Support
 
-VS Code support for the runX language (`.rux`), matching runX **v0.0.2**.
+VS Code support for the runX language (`.rux`), matching runX **v0.0.3**.
 
 ## Features
 
-- Syntax highlighting: `--init using`, `--run`, `--main` … `--end`, function declarations, parameters, `return`, `->` return types, `shell(…)`
-- **Completion**, **hover** (function signatures), **go to definition** (F12) and **outline / document symbols** for user functions
+- Syntax highlighting: `--init using`, `--run`, `--main` … `--end`, function declarations, parameters, `return`, `->` return types, `shell(…)`, `bool` / `true` / `false`, `if` / `else`, `while`, `for … in`, `break` / `continue`, comparison, logical, range (`..` / `..=`), `%` and compound assignment operators
+- **Scope-aware variables**: global variables, parameters, block-scoped locals and read-only `for` loop variables are recognized the way the compiler scopes them, with semantic highlighting (globals use the `static` modifier, loop variables `readonly`)
+- **Completion** (functions, keywords, library members and the variables in scope at the cursor), **hover** (function signatures and variable kinds), **go to definition** (F12, functions and variables) and **outline / document symbols** (functions, parameters, global variables, `--main`, `--run`)
 - **Diagnostics** from `runxc check --message-format json` (checks only; never builds or runs anything), including the compiler's `help:` suggestions
 - **runx.toml**: project detection, key and `build.target` completion, hover documentation, configuration errors
-- Auto-indentation, bracket matching and snippets (`--main`, `--run`, `func`, `funcr`, …)
+- Auto-indentation, bracket matching and snippets (`--main`, `--run`, `func`, `funcr`, `funcrec`, `if`, `ifelse`, `ifelif`, `while`, `for`, `fori`, `global`, …)
 
 ## Building and running
 
@@ -23,7 +24,7 @@ Editor title bar buttons:
 
 **F5** builds and runs. It is a shortcut only: **native breakpoint debugging is not available**.
 
-All building and running is done by `runxc`; the extension contains no runX interpreter.
+All building and running is done by `runxc`; the extension contains no runX interpreter. The variable analysis only reads the source text for editor features — errors always come from the real compiler.
 
 ## Security
 

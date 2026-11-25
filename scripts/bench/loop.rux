@@ -1,0 +1,19 @@
+--init using io
+
+--main
+    int total = 0
+    for i in 0..1000 {
+        if i % 3 == 0 {
+            continue
+        }
+        int j = 0
+        while j < i {
+            total += j % 7
+            j += 1
+        }
+        if total > 1000000000 {
+            break
+        }
+    }
+    io.print(total)
+--end

@@ -53,6 +53,9 @@ pub fn link(
     Ok(info)
 }
 
+/// Main-thread stack reserve of Windows executables, in bytes (8 MiB).
+pub const WINDOWS_STACK_RESERVE: u64 = 8 * 1024 * 1024;
+
 fn is_rust_lld(program: &str) -> bool {
     Path::new(program)
         .file_stem()
@@ -156,6 +159,10 @@ fn windows_command(
         .arg("/SUBSYSTEM:CONSOLE")
         .arg(format!("/ENTRY:{}", entry_symbol(&target)))
         .arg("/NODEFAULTLIB")
+        // Reserve 8 MiB of stack for the main thread (the Windows default is 1 MiB),
+        // matching the usual Linux limit so deep recursion behaves the same on both.
+        // Only address space is reserved; the file size does not change.
+        .arg(format!("/STACK:{WINDOWS_STACK_RESERVE}"))
         .arg(format!("/MACHINE:{machine}"));
     if let Some(lib) = windows_sdk_um_lib(target.arch) {
         cmd.arg(format!("/LIBPATH:{}", lib.display()));

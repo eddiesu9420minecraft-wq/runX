@@ -1,0 +1,24 @@
+--init using io
+
+--main
+    int max = 9223372036854775807
+    int min = -9223372036854775807 - 1
+    int m1 = -1
+    io.print(min / m1)
+    io.print(min % m1)
+    io.print(max + 1 == min)
+    io.print(-7 % 3)
+    int seven = 7
+    io.print(seven % -3)
+    for i in max - 1..=max {
+        io.print(i)
+    }
+    int n = 0
+    for i in min..min + 3 {
+        n += 1
+    }
+    io.print(n)
+    for i in 3..=2 {
+        io.print(i)
+    }
+--end

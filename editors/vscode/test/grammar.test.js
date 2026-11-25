@@ -82,3 +82,52 @@ test('runx.toml syntax highlighting', { skip: !vsctm }, async () => {
   assert.ok(has(t, 'auto_run', 'support.type.property-name.runx-toml'));
   assert.ok(has(t, 'turbo', 'invalid.deprecated.unknown-key.runx-toml'));
 });
+
+test('runX v0.0.3 control flow highlighting', { skip: !vsctm }, async () => {
+  const g = await loadGrammar('runx.tmLanguage.json', 'source.runx');
+  const src = fs.readFileSync(path.join(__dirname, '../../../examples/v003_acceptance.rux'), 'utf8');
+  const t = tokenize(
+    g,
+    src +
+      '\nis_even(int n) -> bool {\n    if n % 2 == 0 && !false || n != 1 {\n        return true\n    } else if n >= 3 {\n        x -= 1\n    }\n' +
+      '    while n > 0 {\n        break\n    }\n    for k in 1..=n {\n        continue\n    }\n    return n <= 2\n}\nelse {\n'
+  );
+  const expect = [
+    ['int', 'storage.type.runx'],
+    ['counter', 'variable.other.global.declaration.runx'],
+    ['bool', 'storage.type.return.runx'],
+    ['if', 'keyword.control.conditional.runx'],
+    ['else', 'keyword.control.conditional.runx'],
+    ['while', 'keyword.control.loop.runx'],
+    ['for', 'keyword.control.loop.runx'],
+    ['in', 'keyword.control.loop.runx'],
+    ['k', 'variable.other.loop.runx'],
+    ['break', 'keyword.control.flow.runx'],
+    ['continue', 'keyword.control.flow.runx'],
+    ['true', 'constant.language.boolean.runx'],
+    ['false', 'constant.language.boolean.runx'],
+    ['==', 'keyword.operator.comparison.runx'],
+    ['!=', 'keyword.operator.comparison.runx'],
+    ['>=', 'keyword.operator.comparison.runx'],
+    ['<=', 'keyword.operator.comparison.runx'],
+    ['<', 'keyword.operator.comparison.runx'],
+    ['>', 'keyword.operator.comparison.runx'],
+    ['&&', 'keyword.operator.logical.runx'],
+    ['||', 'keyword.operator.logical.runx'],
+    ['!', 'keyword.operator.logical.runx'],
+    ['..', 'keyword.operator.range.runx'],
+    ['..=', 'keyword.operator.range.runx'],
+    ['%', 'keyword.operator.arithmetic.runx'],
+    ['+=', 'keyword.operator.assignment.compound.runx'],
+    ['-=', 'keyword.operator.assignment.compound.runx'],
+    ['is_even', 'entity.name.function.declaration.runx'],
+    ['factorial', 'entity.name.function.declaration.runx'],
+  ];
+  for (const [text, scope] of expect) {
+    assert.ok(has(t, text, scope), `${text} should be ${scope}; got ${JSON.stringify(t.filter(([x]) => x === text))}`);
+  }
+  // keywords followed by `{` are never function declarations
+  for (const kw of ['if', 'else', 'while', 'for']) {
+    assert.ok(!has(t, kw, 'entity.name.function.declaration.runx'), kw);
+  }
+});

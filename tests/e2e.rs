@@ -88,7 +88,10 @@ fn version_flag() {
     assert!(out.status.success());
     assert_eq!(
         String::from_utf8_lossy(&out.stdout).trim(),
-        "runxc 0.0.2 (runX v0.0.2, backend: Cranelift)"
+        format!(
+            "runxc {v} (runX v{v}, backend: Cranelift)",
+            v = env!("CARGO_PKG_VERSION")
+        )
     );
     assert!(runxc(&["-V"]).status.success());
 }
@@ -131,12 +134,21 @@ fn cli_errors() {
 fn emit_ir() {
     let dir = work_dir("emit_ir");
     let src = dir.join("main.rux");
-    std::fs::write(&src, "--init using io\n--run\nio.print(1 + 2)\n--end\n").unwrap();
+    std::fs::write(
+        &src,
+        "--init using io\n--run\nint a = 1\nio.print(a + 2)\nio.print(1 + 2)\n--end\n",
+    )
+    .unwrap();
     let out = runxc(&[src.to_str().unwrap(), "--emit", "ir"]);
     assert!(out.status.success());
     let ir = String::from_utf8_lossy(&out.stdout);
     assert!(
-        ir.contains("%2: i64 = add %0, %1") && ir.contains("write.i64 %2, nl"),
+        ir.contains("%3: i64 = add %1, %2") && ir.contains("write.i64 %3, nl"),
+        "{ir}"
+    );
+    // v0.0.3: constant expressions are folded at compile time
+    assert!(
+        ir.contains("%4: i64 = const 3") && ir.contains("write.i64 %4, nl"),
         "{ir}"
     );
 }

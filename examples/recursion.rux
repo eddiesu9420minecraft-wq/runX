@@ -1,0 +1,61 @@
+--init using io
+
+factorial(int n) -> int {
+    if n <= 1 {
+        return 1
+    }
+    return n * factorial(n - 1)
+}
+
+fib(int n) -> int {
+    if n < 2 {
+        return n
+    }
+    return fib(n - 1) + fib(n - 2)
+}
+
+gcd(int a, int b) -> int {
+    if b == 0 {
+        return a
+    }
+    return gcd(b, a % b)
+}
+
+is_even(int n) -> bool {
+    if n == 0 {
+        return true
+    }
+    return is_odd(n - 1)
+}
+
+is_odd(int n) -> bool {
+    if n == 0 {
+        return false
+    }
+    return is_even(n - 1)
+}
+
+sum_to(int n) -> int {
+    if n == 0 {
+        return 0
+    }
+    return n + sum_to(n - 1)
+}
+
+// 9 parameters: some are passed on the stack on every ABI
+mix(int a, int b, int c, int d, int e, int f, int g, int h, int depth) -> int {
+    if depth == 0 {
+        return a + 2 * b + 3 * c + 4 * d + 5 * e + 6 * f + 7 * g + 8 * h
+    }
+    return mix(b, c, d, e, f, g, h, a, depth - 1) + depth
+}
+
+--main
+    io.print(factorial(20))
+    io.print(fib(24))
+    io.print(gcd(1071, 462))
+    io.print(is_even(1000))
+    io.print(is_odd(1001))
+    io.print(sum_to(20000))
+    io.print(mix(1, 2, 3, 4, 5, 6, 7, 8, 9))
+--end

@@ -1,12 +1,19 @@
 //! 語意分析與靜態型別檢查：AST → 已標註型別的程式（typed AST）。
 //!
-//! 檢查分兩階段：
+//! 檢查分三階段：
 //! 1. 收集所有函數簽章（因此函數可以前向引用、互相呼叫與遞迴）。
-//! 2. 逐一檢查函數本體、`--run` 指令與 `--main` 區塊；每個函數與 `--main` 都有獨立的作用域。
+//! 2. 檢查全域變數：初始值必須是編譯期常數，並在此求值（不執行任何使用者函數或 Shell）。
+//! 3. 逐一檢查函數本體、`--run` 指令與 `--main` 區塊。每個函數與 `--main` 都有獨立的作用域，
+//!    每個 `{ … }` 區塊再各自開一層作用域；全域變數在所有函數與 `--main` 中都看得到。
+//!
+//! 同時進行控制流程分析：非 void 函數的每條路徑都必須 `return`，`break` / `continue`
+//! 只能出現在迴圈內，無法到達的程式碼會產生警告。
 
 use std::collections::HashMap;
 
-use crate::ast::{BinOp, EntryItem, Expr, ExprKind, FunctionDecl, Ident, Program, Stmt};
+use crate::ast::{
+    BinOp, EntryItem, Expr, ExprKind, FunctionDecl, GlobalDecl, Ident, Program, Stmt,
+};
 use crate::diagnostic::{Diagnostic, Span};
 use crate::stdlib::{self, Builtin, Param};
 use crate::types::Type;
@@ -17,10 +24,28 @@ pub struct Local {
     pub ty: Type,
 }
 
+/// A value known at compile time.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Const {
+    Int(i64),
+    Bool(bool),
+    Str(String),
+}
+
+/// A module-level variable and its compile-time initial value.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TGlobal {
+    pub name: String,
+    pub ty: Type,
+    pub init: Const,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TypedProgram {
     /// 自訂函數（索引即 `TExprKind::FnCall::func`）
     pub functions: Vec<TFunction>,
+    /// 全域變數（索引即 `TExprKind::Global` / `Place::Global`）
+    pub globals: Vec<TGlobal>,
     /// 進入點（`--main` 區塊）的區域變數
     pub locals: Vec<Local>,
     /// 進入點依序執行的陳述句：`--run` 指令與 `--main` 區塊的內容
@@ -38,6 +63,13 @@ pub struct TFunction {
     pub body: Vec<TStmt>,
 }
 
+/// Where an assignment stores its value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Place {
+    Local(usize),
+    Global(usize),
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TStmt {
     /// 宣告並初始化區域變數
@@ -46,13 +78,32 @@ pub enum TStmt {
         value: TExpr,
     },
     Assign {
-        local: usize,
+        place: Place,
         value: TExpr,
     },
     Expr(TExpr),
     Return(Option<TExpr>),
     /// `--run shell(…)`：執行 Shell 指令，結束碼非 0 時以該結束碼結束整個程式
     RunShell(TExpr),
+    If {
+        cond: TExpr,
+        then_body: Vec<TStmt>,
+        else_body: Vec<TStmt>,
+    },
+    While {
+        cond: TExpr,
+        body: Vec<TStmt>,
+    },
+    /// `for var in start..end` (`inclusive`: `..=`); `start` and `end` are evaluated once.
+    For {
+        var: usize,
+        start: TExpr,
+        end: TExpr,
+        inclusive: bool,
+        body: Vec<TStmt>,
+    },
+    Break,
+    Continue,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -64,9 +115,13 @@ pub struct TExpr {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TExprKind {
     Int(i64),
+    Bool(bool),
     Str(String),
     Local(usize),
+    Global(usize),
     Neg(Box<TExpr>),
+    Not(Box<TExpr>),
+    /// Arithmetic (`int`), comparison (`bool`) or short-circuit logic (`bool`).
     Binary {
         op: BinOp,
         lhs: Box<TExpr>,
@@ -83,6 +138,71 @@ pub enum TExprKind {
     },
 }
 
+/// Why an expression could not be evaluated at compile time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConstError {
+    /// It reads a variable or calls a function.
+    NotConstant,
+    /// `/` or `%` by zero.
+    DivisionByZero,
+}
+
+/// Evaluate an expression at compile time.
+///
+/// Only literals, operators and (for global initializers) earlier globals are
+/// constant; variables, function calls and `shell` never are, so nothing with a
+/// side effect is ever executed by the compiler. Arithmetic wraps exactly like the
+/// generated machine code (`i64::MIN / -1 == i64::MIN`, `i64::MIN % -1 == 0`), and
+/// `&&` / `||` short-circuit: `false && f()` is the constant `false` because `f()`
+/// would never run.
+pub fn const_eval(e: &TExpr, globals: &[Const]) -> Result<Const, ConstError> {
+    use ConstError::*;
+    let int = |e: &TExpr| match const_eval(e, globals)? {
+        Const::Int(v) => Ok(v),
+        _ => Err(NotConstant),
+    };
+    let boolean = |e: &TExpr| match const_eval(e, globals)? {
+        Const::Bool(v) => Ok(v),
+        _ => Err(NotConstant),
+    };
+    Ok(match &e.kind {
+        TExprKind::Int(v) => Const::Int(*v),
+        TExprKind::Bool(v) => Const::Bool(*v),
+        TExprKind::Str(s) => Const::Str(s.clone()),
+        TExprKind::Global(id) => globals.get(*id).cloned().ok_or(NotConstant)?,
+        TExprKind::Local(_) | TExprKind::Call { .. } | TExprKind::FnCall { .. } => {
+            return Err(NotConstant);
+        }
+        TExprKind::Neg(inner) => Const::Int(int(inner)?.wrapping_neg()),
+        TExprKind::Not(inner) => Const::Bool(!boolean(inner)?),
+        TExprKind::Binary { op, lhs, rhs } => match op {
+            BinOp::And => Const::Bool(boolean(lhs)? && boolean(rhs)?),
+            BinOp::Or => Const::Bool(boolean(lhs)? || boolean(rhs)?),
+            BinOp::Eq | BinOp::Ne => {
+                let (l, r) = (const_eval(lhs, globals)?, const_eval(rhs, globals)?);
+                Const::Bool((l == r) == (*op == BinOp::Eq))
+            }
+            _ => {
+                let (l, r) = (int(lhs)?, int(rhs)?);
+                match op {
+                    BinOp::Add => Const::Int(l.wrapping_add(r)),
+                    BinOp::Sub => Const::Int(l.wrapping_sub(r)),
+                    BinOp::Mul => Const::Int(l.wrapping_mul(r)),
+                    BinOp::Div if r == 0 => return Err(DivisionByZero),
+                    BinOp::Div => Const::Int(l.wrapping_div(r)),
+                    BinOp::Rem if r == 0 => return Err(DivisionByZero),
+                    BinOp::Rem => Const::Int(l.wrapping_rem(r)),
+                    BinOp::Lt => Const::Bool(l < r),
+                    BinOp::Le => Const::Bool(l <= r),
+                    BinOp::Gt => Const::Bool(l > r),
+                    BinOp::Ge => Const::Bool(l >= r),
+                    BinOp::And | BinOp::Or | BinOp::Eq | BinOp::Ne => unreachable!(),
+                }
+            }
+        },
+    })
+}
+
 /// 函數簽章（第一階段收集）。
 struct FnSig {
     name: String,
@@ -97,23 +217,63 @@ enum Context {
     Main,
     /// `--run` 指令的參數（沒有任何區域變數）
     Run,
+    /// 全域變數的初始值
+    GlobalInit,
     /// 第 n 個函數
     Function(usize),
+}
+
+/// How control leaves a statement (list).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Flow {
+    /// Execution may continue with the next statement.
+    Continues,
+    /// Every path returns from the function.
+    Returns,
+    /// Every path leaves the block (`return`, `break` or `continue`), not all by `return`.
+    Jumps,
+}
+
+impl Flow {
+    /// Flow of an `if` with both branches.
+    fn join(a: Flow, b: Flow) -> Flow {
+        match (a, b) {
+            (Flow::Returns, Flow::Returns) => Flow::Returns,
+            (Flow::Continues, _) | (_, Flow::Continues) => Flow::Continues,
+            _ => Flow::Jumps,
+        }
+    }
+}
+
+/// Per-function checking state (saved and restored around each function).
+#[derive(Default)]
+struct Frame {
+    /// Innermost scope last.
+    scopes: Vec<HashMap<String, usize>>,
+    locals: Vec<Local>,
+    /// `for` loop variables (read-only).
+    readonly: Vec<usize>,
+    loop_depth: usize,
+    saw_return: bool,
 }
 
 struct Checker {
     loaded: Vec<String>,
     sigs: Vec<FnSig>,
     fn_index: HashMap<String, usize>,
+    globals: Vec<TGlobal>,
+    global_index: HashMap<String, usize>,
     context: Context,
-    scope: HashMap<String, usize>,
-    locals: Vec<Local>,
+    frame: Frame,
     errors: Vec<Diagnostic>,
     warnings: Vec<Diagnostic>,
 }
 
 /// 不能拿來當函數名稱的保留字。
-const RESERVED: &[&str] = &["int", "string", "void", "return", "using"];
+const RESERVED: &[&str] = &["int", "bool", "string", "void", "return", "using"];
+
+const NO_INT_TO_BOOL: &str =
+    "runX never converts `int` to `bool` implicitly; compare explicitly, e.g. `x != 0`";
 
 impl Checker {
     fn err(&mut self, code: &'static str, msg: impl Into<String>, span: Span) {
@@ -138,6 +298,7 @@ impl Checker {
     fn resolve_type(&mut self, name: &str, span: Span) -> Option<Type> {
         match name {
             "int" => Some(Type::Int),
+            "bool" => Some(Type::Bool),
             "string" => {
                 if !self.is_loaded("string") {
                     self.err_help(
@@ -154,38 +315,86 @@ impl Checker {
                     "E0209",
                     format!("unknown type `{other}`"),
                     span,
-                    "the available types are `int` and `string`",
+                    "the available types are `int`, `bool` and `string`",
                 );
                 None
             }
         }
     }
 
-    /// 進入新的作用域（函數或 `--main`），回傳舊的狀態供之後還原。
-    fn enter(&mut self, context: Context) -> (Context, HashMap<String, usize>, Vec<Local>) {
-        let old = (
-            self.context,
-            std::mem::take(&mut self.scope),
-            std::mem::take(&mut self.locals),
-        );
+    /// 進入新的作用域（函數、`--main`、`--run` 或全域初始值），回傳舊的狀態供之後還原。
+    fn enter(&mut self, context: Context) -> (Context, Frame) {
+        let old = (self.context, std::mem::take(&mut self.frame));
         self.context = context;
+        self.frame.scopes.push(HashMap::new());
         old
     }
 
-    fn leave(&mut self, old: (Context, HashMap<String, usize>, Vec<Local>)) -> Vec<Local> {
+    fn leave(&mut self, old: (Context, Frame)) -> Vec<Local> {
         self.context = old.0;
-        self.scope = old.1;
-        std::mem::replace(&mut self.locals, old.2)
+        std::mem::replace(&mut self.frame, old.1).locals
     }
 
     fn declare_local(&mut self, name: &str, ty: Type) -> usize {
-        let id = self.locals.len();
-        self.locals.push(Local {
+        let id = self.frame.locals.len();
+        self.frame.locals.push(Local {
             name: name.to_string(),
             ty,
         });
-        self.scope.insert(name.to_string(), id);
+        self.frame
+            .scopes
+            .last_mut()
+            .expect("a scope is always open")
+            .insert(name.to_string(), id);
         id
+    }
+
+    fn declared_in_current_scope(&self, name: &str) -> bool {
+        self.frame
+            .scopes
+            .last()
+            .is_some_and(|s| s.contains_key(name))
+    }
+
+    /// Resolve a variable: innermost local scope first, then globals.
+    fn lookup(&self, name: &str) -> Option<Place> {
+        for scope in self.frame.scopes.iter().rev() {
+            if let Some(&id) = scope.get(name) {
+                return Some(Place::Local(id));
+            }
+        }
+        self.global_index.get(name).map(|&id| Place::Global(id))
+    }
+
+    fn place_type(&self, place: Place) -> Type {
+        match place {
+            Place::Local(id) => self.frame.locals[id].ty,
+            Place::Global(id) => self.globals[id].ty,
+        }
+    }
+
+    fn place_expr(&self, place: Place) -> TExpr {
+        TExpr {
+            kind: match place {
+                Place::Local(id) => TExprKind::Local(id),
+                Place::Global(id) => TExprKind::Global(id),
+            },
+            ty: self.place_type(place),
+        }
+    }
+
+    fn unknown_variable(&mut self, name: &str, span: Span) {
+        let msg = format!("cannot find variable `{name}` in this scope");
+        if self.fn_index.contains_key(name) {
+            self.err_help(
+                "E0207",
+                msg,
+                span,
+                format!("`{name}` is a function; call it with parentheses: `{name}()`"),
+            );
+        } else {
+            self.err("E0207", msg, span);
+        }
     }
 
     /// 檢查運算式並確保它有值（不是 void）。
@@ -196,6 +405,26 @@ impl Checker {
                 "E0210",
                 "this expression has no value (it returns `void`)",
                 e.span,
+            );
+            return None;
+        }
+        Some(t)
+    }
+
+    /// A condition of `if` / `while`: must be `bool`.
+    fn condition(&mut self, e: &Expr, keyword: &str) -> Option<TExpr> {
+        let t = self.value(e)?;
+        if t.ty != Type::Bool {
+            let help = if t.ty == Type::Int {
+                NO_INT_TO_BOOL.to_string()
+            } else {
+                format!("the condition of `{keyword}` must be a `bool` expression")
+            };
+            self.err_help(
+                "E0222",
+                format!("mismatched types: expected `bool`, found `{}`", t.ty),
+                e.span,
+                help,
             );
             return None;
         }
@@ -293,33 +522,88 @@ impl Checker {
         None
     }
 
+    /// Type of a binary operation, or an error.
+    fn binary_type(&mut self, op: BinOp, l: Type, r: Type, span: Span) -> Option<Type> {
+        let msg = || format!("cannot apply operator `{}` to `{l}` and `{r}`", op.symbol());
+        if op.is_arithmetic() {
+            if l == Type::Int && r == Type::Int {
+                return Some(Type::Int);
+            }
+            if l == Type::Str && r == Type::Str && op == BinOp::Add {
+                self.err_help(
+                    "E0211",
+                    msg(),
+                    span,
+                    "string concatenation is not supported in runX v0.0.3",
+                );
+            } else {
+                self.err("E0211", msg(), span);
+            }
+            return None;
+        }
+        match op {
+            BinOp::Eq | BinOp::Ne => {
+                if l == r {
+                    return Some(Type::Bool);
+                }
+                self.err_help(
+                    "E0206",
+                    format!("mismatched types: cannot compare `{l}` with `{r}`"),
+                    span,
+                    format!("both sides of `{}` must have the same type", op.symbol()),
+                );
+                None
+            }
+            BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                if l == Type::Int && r == Type::Int {
+                    return Some(Type::Bool);
+                }
+                self.err_help(
+                    "E0211",
+                    msg(),
+                    span,
+                    "only `int` values can be ordered; `bool` and `string` support `==` and `!=`",
+                );
+                None
+            }
+            _ => {
+                // && / ||
+                if l == Type::Bool && r == Type::Bool {
+                    return Some(Type::Bool);
+                }
+                if l == Type::Int || r == Type::Int {
+                    self.err_help("E0211", msg(), span, NO_INT_TO_BOOL);
+                } else {
+                    self.err_help(
+                        "E0211",
+                        msg(),
+                        span,
+                        format!("both operands of `{}` must be `bool`", op.symbol()),
+                    );
+                }
+                None
+            }
+        }
+    }
+
     fn expr(&mut self, e: &Expr) -> Option<TExpr> {
         match &e.kind {
             ExprKind::Int(v) => Some(TExpr {
                 kind: TExprKind::Int(*v),
                 ty: Type::Int,
             }),
+            ExprKind::Bool(v) => Some(TExpr {
+                kind: TExprKind::Bool(*v),
+                ty: Type::Bool,
+            }),
             ExprKind::Str(s) => Some(TExpr {
                 kind: TExprKind::Str(s.clone()),
                 ty: Type::Str,
             }),
-            ExprKind::Var(name) => match self.scope.get(name) {
-                Some(&id) => Some(TExpr {
-                    kind: TExprKind::Local(id),
-                    ty: self.locals[id].ty,
-                }),
+            ExprKind::Var(name) => match self.lookup(name) {
+                Some(place) => Some(self.place_expr(place)),
                 None => {
-                    let msg = format!("cannot find variable `{name}` in this scope");
-                    if self.fn_index.contains_key(name) {
-                        self.err_help(
-                            "E0207",
-                            msg,
-                            e.span,
-                            format!("`{name}` is a function; call it with parentheses: `{name}()`"),
-                        );
-                    } else {
-                        self.err("E0207", msg, e.span);
-                    }
+                    self.unknown_variable(name, e.span);
                     None
                 }
             },
@@ -338,35 +622,33 @@ impl Checker {
                     ty: Type::Int,
                 })
             }
-            ExprKind::Binary { op, lhs, rhs } => {
-                let (l, r) = (self.value(lhs), self.value(rhs));
-                let (l, r) = (l?, r?);
-                if l.ty != Type::Int || r.ty != Type::Int {
-                    let msg = format!(
-                        "cannot apply operator `{}` to `{}` and `{}`",
-                        op.symbol(),
-                        l.ty,
-                        r.ty
-                    );
-                    if l.ty == Type::Str && r.ty == Type::Str && *op == BinOp::Add {
-                        self.err_help(
-                            "E0211",
-                            msg,
-                            e.span,
-                            "string concatenation is not supported in runX v0.0.2",
-                        );
+            ExprKind::Not(inner) => {
+                let inner_t = self.value(inner)?;
+                if inner_t.ty != Type::Bool {
+                    let msg = format!("cannot apply unary operator `!` to type `{}`", inner_t.ty);
+                    if inner_t.ty == Type::Int {
+                        self.err_help("E0211", msg, e.span, NO_INT_TO_BOOL);
                     } else {
                         self.err("E0211", msg, e.span);
                     }
                     return None;
                 }
                 Some(TExpr {
+                    kind: TExprKind::Not(Box::new(inner_t)),
+                    ty: Type::Bool,
+                })
+            }
+            ExprKind::Binary { op, lhs, rhs } => {
+                let (l, r) = (self.value(lhs), self.value(rhs));
+                let (l, r) = (l?, r?);
+                let ty = self.binary_type(*op, l.ty, r.ty, e.span)?;
+                Some(TExpr {
                     kind: TExprKind::Binary {
                         op: *op,
                         lhs: Box::new(l),
                         rhs: Box::new(r),
                     },
-                    ty: Type::Int,
+                    ty,
                 })
             }
             ExprKind::FnCall { function, args } => self.fn_call(function, args, e.span),
@@ -412,12 +694,139 @@ impl Checker {
         }
     }
 
-    fn stmt(&mut self, s: &Stmt) -> Option<TStmt> {
+    /// Check a `{ … }` body in a new scope.
+    fn block(&mut self, body: &[Stmt]) -> (Vec<TStmt>, Flow) {
+        self.frame.scopes.push(HashMap::new());
+        let r = self.stmts(body);
+        self.frame.scopes.pop();
+        r
+    }
+
+    /// A loop body: new scope, `break` / `continue` allowed.
+    fn loop_body(&mut self, body: &[Stmt]) -> Vec<TStmt> {
+        self.frame.loop_depth += 1;
+        let (b, _) = self.block(body);
+        self.frame.loop_depth -= 1;
+        b
+    }
+
+    fn mismatch_help(declared: Type, found: Type) -> Option<&'static str> {
+        match (declared, found) {
+            (Type::Bool, Type::Int) => Some(NO_INT_TO_BOOL),
+            (Type::Int, Type::Bool) => Some("runX never converts `bool` to `int` implicitly"),
+            _ => None,
+        }
+    }
+
+    fn stmt(&mut self, s: &Stmt) -> (Option<TStmt>, Flow) {
+        let flow = match s {
+            Stmt::Return { .. } => Flow::Returns,
+            Stmt::Break(_) | Stmt::Continue(_) => Flow::Jumps,
+            _ => Flow::Continues,
+        };
+        match s {
+            Stmt::If {
+                cond,
+                then_body,
+                else_body,
+                ..
+            } => {
+                let cond = self.condition(cond, "if");
+                let (then_body, then_flow) = self.block(then_body);
+                let (else_body, else_flow) = match else_body {
+                    Some(b) => self.block(b),
+                    None => (Vec::new(), Flow::Continues),
+                };
+                let stmt = cond.map(|cond| TStmt::If {
+                    cond,
+                    then_body,
+                    else_body,
+                });
+                (stmt, Flow::join(then_flow, else_flow))
+            }
+            Stmt::While { cond, body, .. } => {
+                let cond = self.condition(cond, "while");
+                let body = self.loop_body(body);
+                (
+                    cond.map(|cond| TStmt::While { cond, body }),
+                    Flow::Continues,
+                )
+            }
+            Stmt::For {
+                var,
+                start,
+                end,
+                inclusive,
+                body,
+                ..
+            } => {
+                let bound = |c: &mut Self, e: &Expr| {
+                    let t = c.value(e)?;
+                    if t.ty != Type::Int {
+                        c.err_help(
+                            "E0224",
+                            format!(
+                                "mismatched types: range bounds must be `int`, found `{}`",
+                                t.ty
+                            ),
+                            e.span,
+                            "`for` loops over integer ranges, e.g. `for i in 0..10`",
+                        );
+                        return None;
+                    }
+                    Some(t)
+                };
+                // The bounds are evaluated outside the loop variable's scope.
+                let start = bound(self, start);
+                let end = bound(self, end);
+                self.frame.scopes.push(HashMap::new());
+                let id = self.declare_local(&var.name, Type::Int);
+                self.frame.readonly.push(id);
+                self.frame.loop_depth += 1;
+                let (body, _) = self.stmts(body);
+                self.frame.loop_depth -= 1;
+                self.frame.scopes.pop();
+                let stmt = match (start, end) {
+                    (Some(start), Some(end)) => Some(TStmt::For {
+                        var: id,
+                        start,
+                        end,
+                        inclusive: *inclusive,
+                        body,
+                    }),
+                    _ => None,
+                };
+                (stmt, Flow::Continues)
+            }
+            Stmt::Break(span) | Stmt::Continue(span) => {
+                let is_break = matches!(s, Stmt::Break(_));
+                let word = if is_break { "break" } else { "continue" };
+                if self.frame.loop_depth == 0 {
+                    self.err_help(
+                        "E0223",
+                        format!("`{word}` outside of a loop"),
+                        *span,
+                        format!("`{word}` can only be used inside a `while` or `for` loop"),
+                    );
+                    return (None, flow);
+                }
+                let stmt = if is_break {
+                    TStmt::Break
+                } else {
+                    TStmt::Continue
+                };
+                (Some(stmt), flow)
+            }
+            _ => (self.simple_stmt(s), flow),
+        }
+    }
+
+    fn simple_stmt(&mut self, s: &Stmt) -> Option<TStmt> {
         match s {
             Stmt::VarDecl { ty, name, value } => {
                 let declared = self.resolve_type(&ty.name, ty.span);
                 let v = self.value(value);
-                if self.scope.contains_key(&name.name) {
+                if self.declared_in_current_scope(&name.name) {
                     self.err(
                         "E0208",
                         format!("variable `{}` is already declared in this scope", name.name),
@@ -430,14 +839,14 @@ impl Checker {
                 let id = self.declare_local(&name.name, declared);
                 let v = v?;
                 if v.ty != declared {
-                    self.err(
-                        "E0206",
-                        format!(
-                            "mismatched types: `{}` is declared as `{declared}` but initialized with `{}`",
-                            name.name, v.ty
-                        ),
-                        value.span,
+                    let msg = format!(
+                        "mismatched types: `{}` is declared as `{declared}` but initialized with `{}`",
+                        name.name, v.ty
                     );
+                    match Self::mismatch_help(declared, v.ty) {
+                        Some(h) => self.err_help("E0206", msg, value.span, h),
+                        None => self.err("E0206", msg, value.span),
+                    }
                     return None;
                 }
                 Some(TStmt::Let {
@@ -445,29 +854,68 @@ impl Checker {
                     value: v,
                 })
             }
-            Stmt::Assign { name, value } => {
+            Stmt::Assign { name, op, value } => {
                 let v = self.value(value);
-                let Some(&id) = self.scope.get(&name.name) else {
-                    self.err(
-                        "E0207",
-                        format!("cannot find variable `{}` in this scope", name.name),
-                        name.span,
-                    );
+                let Some(place) = self.lookup(&name.name) else {
+                    self.unknown_variable(&name.name, name.span);
                     return None;
                 };
-                let v = v?;
-                let want = self.locals[id].ty;
-                if v.ty != want {
-                    self.err(
-                        "E0206",
-                        format!("mismatched types: `{}` has type `{want}` but the assigned value is `{}`", name.name, v.ty),
-                        value.span,
+                if let Place::Local(id) = place
+                    && self.frame.readonly.contains(&id)
+                {
+                    self.err_help(
+                        "E0225",
+                        format!("cannot assign to loop variable `{}`", name.name),
+                        name.span,
+                        format!(
+                            "`for` loop variables are read-only; copy it first: `int j = {}`",
+                            name.name
+                        ),
                     );
                     return None;
                 }
+                let v = v?;
+                let want = self.place_type(place);
+                let value_t = match op {
+                    None => v,
+                    Some(op) => {
+                        if want != Type::Int || v.ty != Type::Int {
+                            self.err_help(
+                                "E0211",
+                                format!(
+                                    "cannot apply `{}=` to `{want}` and `{}`",
+                                    op.symbol(),
+                                    v.ty
+                                ),
+                                name.span.to(value.span),
+                                "compound assignment (`+=`, `-=`, `*=`, `/=`, `%=`) only works on `int`",
+                            );
+                            return None;
+                        }
+                        TExpr {
+                            kind: TExprKind::Binary {
+                                op: *op,
+                                lhs: Box::new(self.place_expr(place)),
+                                rhs: Box::new(v),
+                            },
+                            ty: Type::Int,
+                        }
+                    }
+                };
+                if value_t.ty != want {
+                    let msg = format!(
+                        "mismatched types: `{}` has type `{want}` but the assigned value is `{}`",
+                        name.name, value_t.ty
+                    );
+                    match Self::mismatch_help(want, value_t.ty) {
+                        Some(h) => self.err_help("E0206", msg, value.span, h),
+                        None => self.err("E0206", msg, value.span),
+                    }
+                    return None;
+                }
                 Some(TStmt::Assign {
-                    local: id,
-                    value: v,
+                    place,
+                    value: value_t,
                 })
             }
             Stmt::Return { value, span } => {
@@ -475,6 +923,7 @@ impl Checker {
                     self.err("E0220", "`return` outside of a function", *span);
                     return None;
                 };
+                self.frame.saw_return = true;
                 let want = self.sigs[id].ret;
                 let fname = self.sigs[id].name.clone();
                 match value {
@@ -521,42 +970,49 @@ impl Checker {
                         "E0212",
                         "expression statement has no effect",
                         e.span,
-                        "a statement must be a declaration, an assignment, `return` or a function call",
+                        "a statement must be a declaration, an assignment, a control-flow statement or a function call",
                     );
                     return None;
                 }
                 self.expr(e).map(TStmt::Expr)
             }
+            Stmt::If { .. }
+            | Stmt::While { .. }
+            | Stmt::For { .. }
+            | Stmt::Break(_)
+            | Stmt::Continue(_) => unreachable!("handled by `stmt`"),
         }
     }
 
-    /// 依序檢查陳述句；`return` 之後的陳述句會產生警告並被捨棄。
-    fn stmts(&mut self, body: &[Stmt]) -> (Vec<TStmt>, bool) {
+    /// 依序檢查陳述句；無法到達的陳述句（`return`、`break`、`continue` 之後）
+    /// 會產生警告並被捨棄。
+    fn stmts(&mut self, body: &[Stmt]) -> (Vec<TStmt>, Flow) {
         let mut out = Vec::new();
-        let mut returned = false;
+        let mut flow = Flow::Continues;
+        let mut cause = "";
         for s in body {
-            if returned {
-                let span = match s {
-                    Stmt::VarDecl { ty, .. } => ty.span,
-                    Stmt::Assign { name, .. } => name.span,
-                    Stmt::Return { span, .. } => *span,
-                    Stmt::Expr(e) => e.span,
-                };
-                self.warnings.push(Diagnostic::warning(
-                    "W0002",
-                    "unreachable code after `return`",
-                    span,
-                ));
+            if flow != Flow::Continues {
+                self.warnings.push(
+                    Diagnostic::warning(
+                        "W0002",
+                        format!("unreachable code after {cause}"),
+                        s.span(),
+                    )
+                    .with_help("this statement can never run; remove it"),
+                );
                 break;
             }
-            if matches!(s, Stmt::Return { .. }) {
-                returned = true;
-            }
-            if let Some(t) = self.stmt(s) {
-                out.push(t);
-            }
+            let (t, f) = self.stmt(s);
+            out.extend(t);
+            flow = f;
+            cause = match s {
+                Stmt::Return { .. } => "`return`",
+                Stmt::Break(_) => "`break`",
+                Stmt::Continue(_) => "`continue`",
+                _ => "an `if` whose every branch returns or jumps",
+            };
         }
-        (out, returned)
+        (out, flow)
     }
 
     /// 第一階段：登記函數簽章。
@@ -604,31 +1060,106 @@ impl Checker {
         self.fn_index.entry(name.clone()).or_insert(id);
     }
 
-    /// 第二階段：檢查函數本體。
+    /// 第二階段：全域變數（初始值在編譯期求值）。
+    fn declare_global(&mut self, g: &GlobalDecl) {
+        let declared = self.resolve_type(&g.ty.name, g.ty.span);
+        let old = self.enter(Context::GlobalInit);
+        let v = self.value(&g.value);
+        self.leave(old);
+        if self.global_index.contains_key(&g.name.name) {
+            self.err(
+                "E0228",
+                format!(
+                    "global variable `{}` is defined multiple times",
+                    g.name.name
+                ),
+                g.name.span,
+            );
+            return;
+        }
+        let (Some(declared), Some(v)) = (declared, v) else {
+            return;
+        };
+        if v.ty != declared {
+            let msg = format!(
+                "mismatched types: `{}` is declared as `{declared}` but initialized with `{}`",
+                g.name.name, v.ty
+            );
+            match Self::mismatch_help(declared, v.ty) {
+                Some(h) => self.err_help("E0206", msg, g.value.span, h),
+                None => self.err("E0206", msg, g.value.span),
+            }
+            return;
+        }
+        let inits: Vec<Const> = self.globals.iter().map(|g| g.init.clone()).collect();
+        match const_eval(&v, &inits) {
+            Ok(init) => {
+                self.global_index
+                    .insert(g.name.name.clone(), self.globals.len());
+                self.globals.push(TGlobal {
+                    name: g.name.name.clone(),
+                    ty: declared,
+                    init,
+                });
+            }
+            Err(ConstError::NotConstant) => self.err_help(
+                "E0226",
+                format!(
+                    "the initial value of global variable `{}` must be a compile-time constant",
+                    g.name.name
+                ),
+                g.value.span,
+                "use literals, operators and earlier globals (e.g. `int limit = 60 * 60`); \
+                 function calls and `shell` run only at run time, so assign them inside a function or `--main`",
+            ),
+            Err(ConstError::DivisionByZero) => self.err(
+                "E0227",
+                format!(
+                    "the initial value of global variable `{}` divides by zero",
+                    g.name.name
+                ),
+                g.value.span,
+            ),
+        }
+    }
+
+    /// 第三階段：檢查函數本體。
     fn define_function(&mut self, id: usize, f: &FunctionDecl) -> TFunction {
         let old = self.enter(Context::Function(id));
         for (p, ty) in f.params.iter().zip(self.sigs[id].params.clone()) {
-            if !self.scope.contains_key(&p.name.name) {
+            if !self.declared_in_current_scope(&p.name.name) {
                 self.declare_local(&p.name.name, ty);
             } else {
                 // 重複的參數名稱已回報錯誤；仍保留位置讓參數數量一致。
-                self.locals.push(Local {
+                self.frame.locals.push(Local {
                     name: p.name.name.clone(),
                     ty,
                 });
             }
         }
-        let (body, returned) = self.stmts(&f.body);
+        let (body, flow) = self.stmts(&f.body);
         let ret = self.sigs[id].ret;
-        if ret != Type::Void && !returned {
-            self.err(
-                "E0219",
-                format!(
-                    "function `{}` declares return type `{ret}` but has no `return` statement",
-                    f.name.name
-                ),
-                f.name.span,
-            );
+        if ret != Type::Void && flow != Flow::Returns {
+            if self.frame.saw_return {
+                self.err_help(
+                    "E0219",
+                    format!(
+                        "not all code paths in function `{}` return a value of type `{ret}`",
+                        f.name.name
+                    ),
+                    f.name.span,
+                    "add a `return` at the end of the function, or give every `if` an `else` that returns",
+                );
+            } else {
+                self.err(
+                    "E0219",
+                    format!(
+                        "function `{}` declares return type `{ret}` but has no `return` statement",
+                        f.name.name
+                    ),
+                    f.name.span,
+                );
+            }
         }
         let locals = self.leave(old);
         TFunction {
@@ -724,9 +1255,10 @@ pub fn check(program: &Program) -> Result<TypedProgram, Vec<Diagnostic>> {
         loaded: Vec::new(),
         sigs: Vec::new(),
         fn_index: HashMap::new(),
+        globals: Vec::new(),
+        global_index: HashMap::new(),
         context: Context::Main,
-        scope: HashMap::new(),
-        locals: Vec::new(),
+        frame: Frame::default(),
         errors: Vec::new(),
         warnings: program.warnings.clone(),
     };
@@ -754,6 +1286,9 @@ pub fn check(program: &Program) -> Result<TypedProgram, Vec<Diagnostic>> {
     for f in &program.functions {
         c.declare_function(f);
     }
+    for g in &program.globals {
+        c.declare_global(g);
+    }
     let functions: Vec<TFunction> = program
         .functions
         .iter()
@@ -761,9 +1296,16 @@ pub fn check(program: &Program) -> Result<TypedProgram, Vec<Diagnostic>> {
         .map(|(id, f)| c.define_function(id, f))
         .collect();
 
+    // The entry point (`--main` locals) has its own frame.
+    c.context = Context::Main;
+    c.frame = Frame {
+        scopes: vec![HashMap::new()],
+        ..Frame::default()
+    };
     let mut body = Vec::new();
     for item in &program.entry {
         match item {
+            // `run_directive` saves and restores the `--main` frame itself.
             EntryItem::Run(r) => body.extend(c.run_directive(&r.target)),
             EntryItem::Main(_) => {
                 c.context = Context::Main;
@@ -776,7 +1318,8 @@ pub fn check(program: &Program) -> Result<TypedProgram, Vec<Diagnostic>> {
     if c.errors.is_empty() {
         Ok(TypedProgram {
             functions,
-            locals: c.locals,
+            globals: c.globals,
+            locals: c.frame.locals,
             body,
             warnings: c.warnings,
         })
@@ -1052,6 +1595,231 @@ mod tests {
             first_error("--init using shell\n--run shell(5)\n"),
             ("E0206", 2, 13)
         );
+    }
+
+    // ───────────── v0.0.3 ─────────────
+
+    fn main_src(src: &str) -> String {
+        format!("--init using io\n--init using string\n--main\n{src}\n--end\n")
+    }
+
+    fn main_error(src: &str) -> Diagnostic {
+        check_src(&main_src(src)).unwrap_err().remove(0)
+    }
+
+    #[test]
+    fn bool_and_comparisons() {
+        let p = ok(&main_src(
+            "bool a = true\nbool b = !a || 1 < 2 && 3 >= 3\nbool c = \"x\" == \"y\"\nbool d = a != b\nio.print(a)",
+        ));
+        assert!(
+            p.body
+                .iter()
+                .take(4)
+                .all(|s| matches!(s, TStmt::Let { value, .. } if value.ty == Type::Bool))
+        );
+        // no implicit int <-> bool
+        let e = main_error("bool a = 1");
+        assert_eq!(e.code, "E0206");
+        assert!(e.help.unwrap().contains("x != 0"));
+        assert_eq!(main_error("int a = true").code, "E0206");
+        let e = main_error("bool a = !1");
+        assert_eq!(e.code, "E0211");
+        assert!(e.help.unwrap().contains("x != 0"));
+        assert_eq!(main_error("bool a = 1 && true").code, "E0211");
+        // ordering is int-only; equality needs the same type
+        let e = main_error("bool a = \"a\" < \"b\"");
+        assert_eq!(e.code, "E0211");
+        assert!(e.help.unwrap().contains("=="));
+        assert_eq!(main_error("bool a = true > false").code, "E0211");
+        assert_eq!(main_error("bool a = 1 == true").code, "E0206");
+        assert_eq!(main_error("int a = 5 % true").code, "E0211");
+    }
+
+    #[test]
+    fn conditions_must_be_bool() {
+        let e = main_error("int x = 1\nif x {\n}");
+        assert_eq!((e.code, e.span.line, e.span.col), ("E0222", 5, 4));
+        assert!(e.help.unwrap().contains("x != 0"));
+        assert_eq!(main_error("while \"s\" {\n}").code, "E0222");
+        let e = main_error("for i in true..3 {\n}");
+        assert_eq!(e.code, "E0224");
+        assert_eq!(main_error("for i in 0..\"x\" {\n}").code, "E0224");
+    }
+
+    #[test]
+    fn reassignment_and_compound_assignment() {
+        let p = ok(&main_src(
+            "int x = 10\nx = 20\nx += 5\nx -= 2\nx *= 3\nx /= 2\nx %= 5",
+        ));
+        assert!(
+            matches!(&p.body[2], TStmt::Assign { place: Place::Local(0), value }
+            if matches!(value.kind, TExprKind::Binary { op: BinOp::Add, .. }))
+        );
+        assert_eq!(main_error("string s = \"a\"\ns += \"b\"").code, "E0211");
+        assert_eq!(main_error("bool b = true\nb += 1").code, "E0211");
+        assert_eq!(main_error("int x = 1\nx = false").code, "E0206");
+        assert_eq!(main_error("y += 1").code, "E0207");
+    }
+
+    #[test]
+    fn block_scopes() {
+        // a block sees and can modify outer variables
+        ok(&main_src(
+            "int x = 1\nif true {\n  x = 2\n  int y = x\n}\nwhile x < 5 {\n  x += 1\n}",
+        ));
+        // block variables end with the block
+        let e = main_error("if true {\n  int y = 1\n}\nio.print(y)");
+        assert_eq!((e.code, e.span.line), ("E0207", 7));
+        let e = main_error("for i in 0..3 {\n}\nio.print(i)");
+        assert_eq!(e.code, "E0207");
+        // an inner block may shadow, the same block may not redeclare
+        ok(&main_src(
+            "int x = 1\nif true {\n  string x = \"s\"\n  io.print(x)\n}\nio.print(x)",
+        ));
+        assert_eq!(
+            main_error("if true {\n  int y = 1\n  int y = 2\n}").code,
+            "E0208"
+        );
+        // sibling blocks can reuse a name
+        ok(&main_src(
+            "if true {\n  int t = 1\n} else {\n  int t = 2\n}",
+        ));
+    }
+
+    #[test]
+    fn loop_variable_is_read_only() {
+        let e = main_error("for i in 0..3 {\n  i = 5\n}");
+        assert_eq!(e.code, "E0225");
+        assert!(e.help.unwrap().contains("int j = i"));
+        assert_eq!(main_error("for i in 0..3 {\n  i += 1\n}").code, "E0225");
+        // the bounds cannot see the loop variable
+        assert_eq!(main_error("for i in 0..i {\n}").code, "E0207");
+    }
+
+    #[test]
+    fn break_and_continue_need_a_loop() {
+        let e = main_error("break");
+        assert_eq!((e.code, e.span.line), ("E0223", 4));
+        assert!(e.help.unwrap().contains("while"));
+        assert_eq!(main_error("if true {\n  continue\n}").code, "E0223");
+        // a loop in the caller does not count
+        assert_eq!(
+            first_error("f {\n  break\n}\n--main\nwhile true {\n  f()\n}\n--end\n").0,
+            "E0223"
+        );
+        ok(&main_src(
+            "while true {\n  if true {\n    break\n  }\n  continue\n}",
+        ));
+    }
+
+    #[test]
+    fn return_paths() {
+        // every branch returns
+        ok(
+            "--init using io\nsign(int n) -> int {\n  if n > 0 {\n    return 1\n  } else if n < 0 {\n    return -1\n  } else {\n    return 0\n  }\n}\n--run sign(1)\n",
+        );
+        ok(
+            "fact(int n) -> int {\n  if n <= 1 {\n    return 1\n  }\n  return n * fact(n - 1)\n}\n--run fact(5)\n",
+        );
+        // a missing else
+        let e = check_src("f(int n) -> int {\n  if n > 0 {\n    return 1\n  }\n}\n--run f(1)\n")
+            .unwrap_err();
+        assert_eq!((e[0].code, e[0].span.line), ("E0219", 1));
+        assert!(
+            e[0].message.contains("not all code paths"),
+            "{}",
+            e[0].message
+        );
+        assert!(e[0].help.as_deref().unwrap().contains("else"));
+        // a loop may run zero times
+        let e =
+            check_src("f -> int {\n  while true {\n    return 1\n  }\n}\n--run f\n").unwrap_err();
+        assert_eq!(e[0].code, "E0219");
+        // void functions can return early from a branch
+        ok(
+            "--init using io\nf(int n) {\n  if n > 0 {\n    return\n  }\n  io.print(n)\n}\n--run f(1)\n",
+        );
+    }
+
+    #[test]
+    fn unreachable_code_after_jumps() {
+        let p = ok(
+            "--init using io\nf(int n) -> int {\n  if n > 0 {\n    return 1\n  } else {\n    return 2\n  }\n  io.print(3)\n}\n--run f(1)\n",
+        );
+        assert_eq!((p.warnings[0].code, p.warnings[0].span.line), ("W0002", 8));
+        let p = ok(&main_src("while true {\n  break\n  io.print(1)\n}"));
+        assert_eq!(p.warnings.len(), 1);
+        assert!(p.warnings[0].message.contains("`break`"));
+        let p = ok(&main_src("for i in 0..3 {\n  continue\n  io.print(i)\n}"));
+        assert!(p.warnings[0].message.contains("`continue`"));
+    }
+
+    #[test]
+    fn globals() {
+        let p = ok(
+            "--init using io\n--init using string\nint counter = 0\nint limit = 60 * 60 + counter\n\
+            bool on = !false\nstring name = \"runX\"\nbump {\n  counter += 1\n}\n\
+            --run bump\n--main\n  io.print(counter)\n  io.print(limit % 7)\n  int counter = 5\n  io.print(counter)\n--end\n",
+        );
+        assert_eq!(
+            p.globals.iter().map(|g| g.init.clone()).collect::<Vec<_>>(),
+            vec![
+                Const::Int(0),
+                Const::Int(3600),
+                Const::Bool(true),
+                Const::Str("runX".into())
+            ]
+        );
+        assert!(matches!(
+            &p.functions[0].body[0],
+            TStmt::Assign {
+                place: Place::Global(0),
+                ..
+            }
+        ));
+        // the local `counter` shadows the global in --main
+        assert!(matches!(&p.body[3], TStmt::Let { local: 0, .. }));
+        // initializers must be compile-time constants: no calls, no shell
+        let e = check_src("f -> int {\n  return 1\n}\nint x = f()\n--run f\n").unwrap_err();
+        assert_eq!((e[0].code, e[0].span.line), ("E0226", 4));
+        assert!(e[0].help.as_deref().unwrap().contains("run time"));
+        assert_eq!(
+            first_error("--init using shell\nint x = shell(\"echo\")\n--main\n--end\n").0,
+            "E0226"
+        );
+        assert_eq!(
+            first_error("int x = 1 / 0\n--main\n--end\n"),
+            ("E0227", 1, 9)
+        );
+        assert_eq!(
+            first_error("int x = 1\nint x = 2\n--main\n--end\n"),
+            ("E0228", 2, 5)
+        );
+        assert_eq!(
+            first_error("int x = 1\nbool y = x\n--main\n--end\n").0,
+            "E0206"
+        );
+        // only earlier globals are visible in an initializer
+        assert_eq!(
+            first_error("int a = b\nint b = 1\n--main\n--end\n"),
+            ("E0207", 1, 9)
+        );
+    }
+
+    #[test]
+    fn const_eval_matches_machine_semantics() {
+        let e = |src: &str| {
+            let p = ok(&format!("int v = {src}\n--main\n--end\n"));
+            p.globals[0].init.clone()
+        };
+        assert_eq!(e("-7 / 2"), Const::Int(-3));
+        assert_eq!(e("-7 % 2"), Const::Int(-1));
+        assert_eq!(e("7 % -2"), Const::Int(1));
+        assert_eq!(e("(-9223372036854775807 - 1) / -1"), Const::Int(i64::MIN));
+        assert_eq!(e("(-9223372036854775807 - 1) % -1"), Const::Int(0));
+        assert_eq!(e("9223372036854775807 + 1"), Const::Int(i64::MIN));
+        assert_eq!(first_error("int v = 5 % 0\n--main\n--end\n").0, "E0227");
     }
 
     #[test]

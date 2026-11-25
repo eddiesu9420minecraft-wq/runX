@@ -16,6 +16,15 @@ pub enum TokenKind {
     Return,
     /// `using`
     Using,
+    If,
+    Else,
+    While,
+    For,
+    In,
+    Break,
+    Continue,
+    True,
+    False,
     Ident(String),
     Int(i64),
     Str(String),
@@ -23,6 +32,32 @@ pub enum TokenKind {
     Minus,
     Star,
     Slash,
+    /// `%`
+    Percent,
+    /// `!`
+    Not,
+    /// `==`
+    EqEq,
+    /// `!=`
+    NotEq,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    /// `&&`
+    AndAnd,
+    /// `||`
+    OrOr,
+    /// `+=` `-=` `*=` `/=` `%=`
+    PlusAssign,
+    MinusAssign,
+    StarAssign,
+    SlashAssign,
+    PercentAssign,
+    /// `..`
+    DotDot,
+    /// `..=`
+    DotDotEq,
     LParen,
     RParen,
     LBrace,
@@ -46,6 +81,32 @@ impl TokenKind {
             TokenKind::End => "`--end`".into(),
             TokenKind::Return => "`return`".into(),
             TokenKind::Using => "`using`".into(),
+            TokenKind::If => "`if`".into(),
+            TokenKind::Else => "`else`".into(),
+            TokenKind::While => "`while`".into(),
+            TokenKind::For => "`for`".into(),
+            TokenKind::In => "`in`".into(),
+            TokenKind::Break => "`break`".into(),
+            TokenKind::Continue => "`continue`".into(),
+            TokenKind::True => "`true`".into(),
+            TokenKind::False => "`false`".into(),
+            TokenKind::Percent => "`%`".into(),
+            TokenKind::Not => "`!`".into(),
+            TokenKind::EqEq => "`==`".into(),
+            TokenKind::NotEq => "`!=`".into(),
+            TokenKind::Lt => "`<`".into(),
+            TokenKind::Le => "`<=`".into(),
+            TokenKind::Gt => "`>`".into(),
+            TokenKind::Ge => "`>=`".into(),
+            TokenKind::AndAnd => "`&&`".into(),
+            TokenKind::OrOr => "`||`".into(),
+            TokenKind::PlusAssign => "`+=`".into(),
+            TokenKind::MinusAssign => "`-=`".into(),
+            TokenKind::StarAssign => "`*=`".into(),
+            TokenKind::SlashAssign => "`/=`".into(),
+            TokenKind::PercentAssign => "`%=`".into(),
+            TokenKind::DotDot => "`..`".into(),
+            TokenKind::DotDotEq => "`..=`".into(),
             TokenKind::Ident(s) => format!("identifier `{s}`"),
             TokenKind::Int(v) => format!("integer `{v}`"),
             TokenKind::Str(_) => "string literal".into(),
@@ -147,10 +208,20 @@ impl<'a> Lexer<'a> {
                     let kind = match word.as_str() {
                         "using" => TokenKind::Using,
                         "return" => TokenKind::Return,
+                        "if" => TokenKind::If,
+                        "else" => TokenKind::Else,
+                        "while" => TokenKind::While,
+                        "for" => TokenKind::For,
+                        "in" => TokenKind::In,
+                        "break" => TokenKind::Break,
+                        "continue" => TokenKind::Continue,
+                        "true" => TokenKind::True,
+                        "false" => TokenKind::False,
                         _ => TokenKind::Ident(word),
                     };
                     self.push(kind, line, col);
                 }
+                _ if self.operator(c, line, col) => {}
                 _ => {
                     self.bump();
                     let kind = match c {
@@ -183,6 +254,64 @@ impl<'a> Lexer<'a> {
             span: Span::new(self.line, self.col, 1),
         });
         (self.tokens, self.errors)
+    }
+
+    /// Two- and three-character operators (`==`, `&&`, `+=`, `..=`, …) and the
+    /// single-character ones that only exist since v0.0.3 (`%`, `!`, `<`, `>`).
+    fn operator(&mut self, c: char, line: u32, col: u32) -> bool {
+        let next = self.peek2().1;
+        let two = |k| Some((k, 2));
+        let found = match (c, next) {
+            ('=', Some('=')) => two(TokenKind::EqEq),
+            ('!', Some('=')) => two(TokenKind::NotEq),
+            ('<', Some('=')) => two(TokenKind::Le),
+            ('>', Some('=')) => two(TokenKind::Ge),
+            ('&', Some('&')) => two(TokenKind::AndAnd),
+            ('|', Some('|')) => two(TokenKind::OrOr),
+            ('+', Some('=')) => two(TokenKind::PlusAssign),
+            ('-', Some('=')) => two(TokenKind::MinusAssign),
+            ('*', Some('=')) => two(TokenKind::StarAssign),
+            ('/', Some('=')) => two(TokenKind::SlashAssign),
+            ('%', Some('=')) => two(TokenKind::PercentAssign),
+            ('.', Some('.')) => {
+                let mut it = self.chars.clone();
+                it.next();
+                it.next();
+                if it.next() == Some('=') {
+                    Some((TokenKind::DotDotEq, 3))
+                } else {
+                    two(TokenKind::DotDot)
+                }
+            }
+            ('%', _) => Some((TokenKind::Percent, 1)),
+            ('!', _) => Some((TokenKind::Not, 1)),
+            ('<', _) => Some((TokenKind::Lt, 1)),
+            ('>', _) => Some((TokenKind::Gt, 1)),
+            ('&' | '|', _) => {
+                self.bump();
+                self.errors.push(
+                    Diagnostic::new(
+                        "E0001",
+                        format!("unknown character `{c}`"),
+                        Span::new(line, col, 1),
+                    )
+                    .with_help(format!(
+                        "use `{c}{c}` for logical {}",
+                        if c == '&' { "AND" } else { "OR" }
+                    )),
+                );
+                return true;
+            }
+            _ => None,
+        };
+        let Some((kind, n)) = found else {
+            return false;
+        };
+        for _ in 0..n {
+            self.bump();
+        }
+        self.push(kind, line, col);
+        true
     }
 
     /// `--` 後面緊接著字母才視為指令（例如 `--init`）。
@@ -415,7 +544,93 @@ add(int a) -> int { return a }
                 Eof
             ]
         );
-        assert_eq!(lex("a - >b").unwrap_err()[0].code, "E0001");
+        // `- >` is not an arrow (since v0.0.3 `>` is the greater-than operator)
+        assert_eq!(
+            kinds("a - >b"),
+            vec![Ident("a".into()), Minus, Gt, Ident("b".into()), Eof]
+        );
+    }
+
+    #[test]
+    fn v003_operators_and_keywords() {
+        assert_eq!(
+            kinds("a == b != c < d <= e > f >= g && !h || i % j"),
+            vec![
+                Ident("a".into()),
+                EqEq,
+                Ident("b".into()),
+                NotEq,
+                Ident("c".into()),
+                Lt,
+                Ident("d".into()),
+                Le,
+                Ident("e".into()),
+                Gt,
+                Ident("f".into()),
+                Ge,
+                Ident("g".into()),
+                AndAnd,
+                Not,
+                Ident("h".into()),
+                OrOr,
+                Ident("i".into()),
+                Percent,
+                Ident("j".into()),
+                Eof
+            ]
+        );
+        assert_eq!(
+            kinds("x += 1 -= *= /= %= = =="),
+            vec![
+                Ident("x".into()),
+                PlusAssign,
+                Int(1),
+                MinusAssign,
+                StarAssign,
+                SlashAssign,
+                PercentAssign,
+                Assign,
+                EqEq,
+                Eof
+            ]
+        );
+        assert_eq!(
+            kinds("for i in 0..10 1..=n"),
+            vec![
+                For,
+                Ident("i".into()),
+                In,
+                Int(0),
+                DotDot,
+                Int(10),
+                Int(1),
+                DotDotEq,
+                Ident("n".into()),
+                Eof
+            ]
+        );
+        assert_eq!(
+            kinds("if else while break continue true false bool"),
+            vec![
+                If,
+                Else,
+                While,
+                Break,
+                Continue,
+                True,
+                False,
+                Ident("bool".into()),
+                Eof
+            ]
+        );
+        // `--end` / `->` / `-=` / `- -` stay distinct
+        assert_eq!(
+            kinds("a -= -1"),
+            vec![Ident("a".into()), MinusAssign, Minus, Int(1), Eof]
+        );
+        let e = lex("a & b").unwrap_err();
+        assert_eq!((e[0].code, e[0].span.col), ("E0001", 3));
+        assert!(e[0].help.as_deref().unwrap().contains("&&"));
     }
 
     #[test]

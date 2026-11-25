@@ -12,7 +12,22 @@ const cp = require('child_process');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { analyze, signature, wordAt, LIBRARIES, GLOBALS } = require('./lib/symbols');
+const {
+  analyze,
+  signature,
+  wordAt,
+  scan,
+  variableAt,
+  visibleAt,
+  describeVariable,
+  semanticTokens,
+  TOKEN_TYPES,
+  TOKEN_MODIFIERS,
+  LIBRARIES,
+  GLOBALS,
+  CONTROL,
+  TYPES,
+} = require('./lib/symbols');
 const manifest = require('./lib/manifest');
 
 const MANIFEST = 'runx.toml';
@@ -124,11 +139,17 @@ function fnAt(doc, position) {
   return { w, fn: w.library ? null : analyze(doc.getText()).functions.find((f) => f.name === w.word) };
 }
 
+let semanticLegend;
+
 const providers = {
   documentSymbols: {
     provideDocumentSymbols(doc) {
-      const info = analyze(doc.getText());
+      const { info, globals } = scan(doc.getText());
       const out = [];
+      for (const g of globals) {
+        const r = new vscode.Range(g.line, g.column, g.line, g.column + g.name.length);
+        out.push(new vscode.DocumentSymbol(g.name, `global ${g.type}`, vscode.SymbolKind.Variable, r, r));
+      }
       for (const f of info.functions) {
         const range = new vscode.Range(f.line, 0, f.endLine, doc.lineAt(f.endLine).text.length);
         const sel = new vscode.Range(f.line, f.column, f.line, f.column + f.name.length);
@@ -153,6 +174,8 @@ const providers = {
 
   definition: {
     provideDefinition(doc, position) {
+      const v = variableAt(doc.getText(), position.line, position.character);
+      if (v) return new vscode.Location(doc.uri, new vscode.Position(v.line, v.column));
       const hit = fnAt(doc, position);
       if (!hit || !hit.fn) return null;
       return new vscode.Location(doc.uri, new vscode.Position(hit.fn.line, hit.fn.column));
@@ -165,7 +188,12 @@ const providers = {
       if (!hit) return null;
       const { w, fn } = hit;
       const md = new vscode.MarkdownString();
-      if (fn) {
+      const v = w.library ? null : variableAt(doc.getText(), position.line, position.character);
+      if (v) {
+        const d = describeVariable(v);
+        md.appendCodeblock(d.code, 'runx');
+        md.appendMarkdown(d.text);
+      } else if (fn) {
         md.appendCodeblock(signature(fn), 'runx');
         md.appendMarkdown(fn.ret ? `Returns \`${fn.ret}\`` : 'Returns nothing (void)');
       } else if (w.library && LIBRARIES[w.library] && LIBRARIES[w.library][w.word]) {
@@ -211,8 +239,15 @@ const providers = {
         it.insertText = new vscode.SnippetString(isRun && f.params.length === 0 ? f.name : `${f.name}(${args})`);
         items.push(it);
       }
-      for (const kw of ['return', 'int', 'string']) {
+      for (const kw of [...CONTROL, ...TYPES, 'true', 'false']) {
         items.push(new vscode.CompletionItem(kw, vscode.CompletionItemKind.Keyword));
+      }
+      // variables in scope at the cursor (globals, parameters, locals, loop variables)
+      for (const v of visibleAt(doc.getText(), position.line, position.character)) {
+        const it = new vscode.CompletionItem(v.name, vscode.CompletionItemKind.Variable);
+        it.detail = describeVariable(v).code;
+        it.documentation = describeVariable(v).text;
+        items.push(it);
       }
       for (const l of Object.keys(LIBRARIES)) {
         if (l !== 'shell') items.push(new vscode.CompletionItem(l, vscode.CompletionItemKind.Module));
@@ -223,6 +258,16 @@ const providers = {
       shell.insertText = new vscode.SnippetString('shell("$1")');
       items.push(shell);
       return items;
+    },
+  },
+
+  semanticTokens: {
+    provideDocumentSemanticTokens(doc) {
+      const builder = new vscode.SemanticTokensBuilder(semanticLegend);
+      for (const [line, start, length, type, mods] of semanticTokens(doc.getText())) {
+        builder.push(line, start, length, type, mods);
+      }
+      return builder.build();
     },
   },
 
@@ -369,6 +414,7 @@ function updateStatus() {
 
 function activate(ctx) {
   context = ctx;
+  semanticLegend = new vscode.SemanticTokensLegend(TOKEN_TYPES, TOKEN_MODIFIERS);
   diagnostics = vscode.languages.createDiagnosticCollection('runx');
   statusItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 50);
   const runx = { language: 'runx' };
@@ -377,6 +423,7 @@ function activate(ctx) {
     diagnostics,
     statusItem,
     vscode.languages.registerDocumentSymbolProvider(runx, providers.documentSymbols),
+    vscode.languages.registerDocumentSemanticTokensProvider(runx, providers.semanticTokens, semanticLegend),
     vscode.languages.registerDefinitionProvider(runx, providers.definition),
     vscode.languages.registerHoverProvider(runx, providers.hover),
     vscode.languages.registerCompletionItemProvider(runx, providers.completion, '.', ' '),

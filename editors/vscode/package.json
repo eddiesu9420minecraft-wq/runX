@@ -1,8 +1,8 @@
 {
   "name": "runx-language-support",
   "displayName": "runX Language Support",
-  "description": "runX (.rux) syntax highlighting, completion, hover, go to definition, outline, runx.toml support, and building and running with runxc",
-  "version": "0.0.2",
+  "description": "runX (.rux) syntax highlighting, scope-aware completion, hover and go to definition, outline, runx.toml support, and building and running with runxc",
+  "version": "0.0.3",
   "publisher": "runx",
   "license": "MIT",
   "engines": {

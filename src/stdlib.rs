@@ -21,7 +21,7 @@ pub enum Builtin {
 /// 參數規格。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Param {
-    /// int 或 string 皆可
+    /// int、bool 或 string 皆可
     Printable,
     Exact(Type),
 }

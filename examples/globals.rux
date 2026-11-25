@@ -1,0 +1,20 @@
+--init using io
+
+// Module-level variables live in the native data section.
+// Their initial values must be compile-time constants.
+int counter = 0
+int limit = 3
+
+increment {
+    counter += 1
+}
+
+--run increment
+--run increment
+
+--main
+    while counter < limit {
+        increment()
+    }
+    io.print(counter)
+--end

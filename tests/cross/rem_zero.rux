@@ -1,0 +1,8 @@
+--init using io
+
+--main
+    int zero = 0
+    io.print(1)
+    io.print(10 % zero)
+    io.print(2)
+--end

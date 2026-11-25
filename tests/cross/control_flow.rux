@@ -1,0 +1,54 @@
+--init using io
+--init using string
+
+int counter = 0
+string label = "runX"
+bool verbose = false
+
+side(int tag, bool result) -> bool {
+    io.write(tag)
+    counter += 1
+    return result
+}
+
+grade(int score) -> string {
+    if score >= 90 {
+        return "A"
+    } else if score >= 60 {
+        return "PASS"
+    } else {
+        return "FAIL"
+    }
+}
+
+--main
+    io.print(grade(95))
+    io.print(grade(60))
+    io.print(grade(12))
+    bool r = side(1, false) && side(2, true)
+    r = side(3, true) || side(4, true)
+    io.print("")
+    io.print(counter)
+    for i in 0..100 {
+        if i == 5 {
+            continue
+        }
+        if i == 10 {
+            break
+        }
+        io.write(i)
+    }
+    io.print("")
+    int total = 0
+    int row = 1
+    while row <= 4 {
+        for col in 1..=row {
+            total += row * col
+        }
+        row += 1
+    }
+    io.print(total)
+    io.print(label == "runX" && !verbose)
+    io.print(label != "runx")
+    io.print("你好" == "你好")
+--end
