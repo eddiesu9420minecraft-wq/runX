@@ -1,0 +1,397 @@
+//! 詞法分析：把原始碼切成 Token。
+
+use crate::diagnostic::{Diagnostic, Span};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TokenKind {
+    /// `--init`
+    Init,
+    /// `--run`
+    Run,
+    /// `--end`
+    End,
+    /// `using`
+    Using,
+    Ident(String),
+    Int(i64),
+    Str(String),
+    Plus,
+    Minus,
+    Star,
+    Slash,
+    LParen,
+    RParen,
+    Comma,
+    Dot,
+    Assign,
+    Newline,
+    Eof,
+}
+
+impl TokenKind {
+    /// 給錯誤訊息用的描述。
+    pub fn describe(&self) -> String {
+        match self {
+            TokenKind::Init => "`--init`".into(),
+            TokenKind::Run => "`--run`".into(),
+            TokenKind::End => "`--end`".into(),
+            TokenKind::Using => "`using`".into(),
+            TokenKind::Ident(s) => format!("識別字 `{s}`"),
+            TokenKind::Int(v) => format!("整數 `{v}`"),
+            TokenKind::Str(_) => "字串".into(),
+            TokenKind::Plus => "`+`".into(),
+            TokenKind::Minus => "`-`".into(),
+            TokenKind::Star => "`*`".into(),
+            TokenKind::Slash => "`/`".into(),
+            TokenKind::LParen => "`(`".into(),
+            TokenKind::RParen => "`)`".into(),
+            TokenKind::Comma => "`,`".into(),
+            TokenKind::Dot => "`.`".into(),
+            TokenKind::Assign => "`=`".into(),
+            TokenKind::Newline => "換行".into(),
+            TokenKind::Eof => "檔案結尾".into(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Token {
+    pub kind: TokenKind,
+    pub span: Span,
+}
+
+struct Lexer<'a> {
+    chars: std::iter::Peekable<std::str::Chars<'a>>,
+    line: u32,
+    col: u32,
+    tokens: Vec<Token>,
+    errors: Vec<Diagnostic>,
+}
+
+impl<'a> Lexer<'a> {
+    fn peek(&mut self) -> Option<char> {
+        self.chars.peek().copied()
+    }
+
+    fn peek2(&self) -> (Option<char>, Option<char>) {
+        let mut it = self.chars.clone();
+        (it.next(), it.next())
+    }
+
+    fn bump(&mut self) -> Option<char> {
+        let c = self.chars.next()?;
+        if c == '\n' {
+            self.line += 1;
+            self.col = 1;
+        } else {
+            self.col += 1;
+        }
+        Some(c)
+    }
+
+    fn push(&mut self, kind: TokenKind, line: u32, col: u32) {
+        let len = if self.line == line { self.col - col } else { 1 };
+        self.tokens.push(Token {
+            kind,
+            span: Span::new(line, col, len),
+        });
+    }
+
+    fn run(mut self) -> (Vec<Token>, Vec<Diagnostic>) {
+        while let Some(c) = self.peek() {
+            let (line, col) = (self.line, self.col);
+            match c {
+                ' ' | '\t' | '\r' => {
+                    self.bump();
+                }
+                '\n' => {
+                    self.bump();
+                    self.tokens.push(Token {
+                        kind: TokenKind::Newline,
+                        span: Span::new(line, col, 1),
+                    });
+                }
+                '/' if self.peek2().1 == Some('/') => {
+                    while let Some(c) = self.peek() {
+                        if c == '\n' {
+                            break;
+                        }
+                        self.bump();
+                    }
+                }
+                '-' if matches!(self.peek2(), (_, Some('-'))) && self.directive_follows() => {
+                    self.directive(line, col)
+                }
+                '0'..='9' => self.number(line, col),
+                '"' => self.string(line, col),
+                c if c.is_alphabetic() || c == '_' => {
+                    let word = self.word();
+                    let kind = if word == "using" {
+                        TokenKind::Using
+                    } else {
+                        TokenKind::Ident(word)
+                    };
+                    self.push(kind, line, col);
+                }
+                _ => {
+                    self.bump();
+                    let kind = match c {
+                        '+' => TokenKind::Plus,
+                        '-' => TokenKind::Minus,
+                        '*' => TokenKind::Star,
+                        '/' => TokenKind::Slash,
+                        '(' => TokenKind::LParen,
+                        ')' => TokenKind::RParen,
+                        ',' => TokenKind::Comma,
+                        '.' => TokenKind::Dot,
+                        '=' => TokenKind::Assign,
+                        other => {
+                            self.errors.push(Diagnostic::new(
+                                "E0001",
+                                format!("無法識別的字元 `{other}`"),
+                                Span::new(line, col, 1),
+                            ));
+                            continue;
+                        }
+                    };
+                    self.push(kind, line, col);
+                }
+            }
+        }
+        self.tokens.push(Token {
+            kind: TokenKind::Eof,
+            span: Span::new(self.line, self.col, 1),
+        });
+        (self.tokens, self.errors)
+    }
+
+    /// `--` 後面緊接著字母才視為指令（例如 `--init`）。
+    fn directive_follows(&self) -> bool {
+        let mut it = self.chars.clone();
+        it.next();
+        it.next();
+        matches!(it.next(), Some(c) if c.is_alphabetic())
+    }
+
+    fn word(&mut self) -> String {
+        let mut s = String::new();
+        while let Some(c) = self.peek() {
+            if c.is_alphanumeric() || c == '_' {
+                s.push(c);
+                self.bump();
+            } else {
+                break;
+            }
+        }
+        s
+    }
+
+    fn directive(&mut self, line: u32, col: u32) {
+        self.bump();
+        self.bump();
+        let word = self.word();
+        let kind = match word.as_str() {
+            "init" => TokenKind::Init,
+            "run" => TokenKind::Run,
+            "end" => TokenKind::End,
+            _ => {
+                self.errors.push(Diagnostic::new(
+                    "E0005",
+                    format!("未知的指令 `--{word}`（可用：--init、--run、--end）"),
+                    Span::new(line, col, self.col - col),
+                ));
+                return;
+            }
+        };
+        self.push(kind, line, col);
+    }
+
+    fn number(&mut self, line: u32, col: u32) {
+        let mut digits = String::new();
+        while let Some(c) = self.peek() {
+            if c.is_ascii_digit() || c == '_' {
+                if c != '_' {
+                    digits.push(c);
+                }
+                self.bump();
+            } else {
+                break;
+            }
+        }
+        if matches!(self.peek(), Some(c) if c.is_alphabetic()) {
+            let rest = self.word();
+            self.errors.push(Diagnostic::new(
+                "E0001",
+                format!("無效的數字字面值 `{digits}{rest}`"),
+                Span::new(line, col, self.col - col),
+            ));
+            return;
+        }
+        match digits.parse::<i64>() {
+            Ok(v) => self.push(TokenKind::Int(v), line, col),
+            Err(_) => self.errors.push(Diagnostic::new(
+                "E0004",
+                format!("整數字面值 `{digits}` 超出 int（64 位元有號整數）範圍"),
+                Span::new(line, col, self.col - col),
+            )),
+        }
+    }
+
+    fn string(&mut self, line: u32, col: u32) {
+        self.bump(); // 開頭的 "
+        let mut value = String::new();
+        loop {
+            let (el, ec) = (self.line, self.col);
+            match self.peek() {
+                None | Some('\n') => {
+                    self.errors.push(Diagnostic::new(
+                        "E0002",
+                        "字串缺少結尾的 `\"`",
+                        Span::new(line, col, 1),
+                    ));
+                    return;
+                }
+                Some('"') => {
+                    self.bump();
+                    break;
+                }
+                Some('\\') => {
+                    self.bump();
+                    let esc = self.bump();
+                    match esc {
+                        Some('n') => value.push('\n'),
+                        Some('t') => value.push('\t'),
+                        Some('r') => value.push('\r'),
+                        Some('0') => value.push('\0'),
+                        Some('\\') => value.push('\\'),
+                        Some('"') => value.push('"'),
+                        Some('\n') | None => {
+                            self.errors.push(Diagnostic::new(
+                                "E0002",
+                                "字串缺少結尾的 `\"`",
+                                Span::new(line, col, 1),
+                            ));
+                            return;
+                        }
+                        Some(other) => self.errors.push(Diagnostic::new(
+                            "E0003",
+                            format!("無效的跳脫字元 `\\{other}`"),
+                            Span::new(el, ec, 2),
+                        )),
+                    }
+                }
+                Some(c) => {
+                    value.push(c);
+                    self.bump();
+                }
+            }
+        }
+        self.push(TokenKind::Str(value), line, col);
+    }
+}
+
+/// 將原始碼轉為 Token 序列；有錯誤時回傳全部錯誤。
+pub fn lex(source: &str) -> Result<Vec<Token>, Vec<Diagnostic>> {
+    let source = source.strip_prefix('\u{feff}').unwrap_or(source);
+    let lexer = Lexer {
+        chars: source.chars().peekable(),
+        line: 1,
+        col: 1,
+        tokens: Vec::new(),
+        errors: Vec::new(),
+    };
+    let (tokens, errors) = lexer.run();
+    if errors.is_empty() {
+        Ok(tokens)
+    } else {
+        Err(errors)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use TokenKind::*;
+
+    fn kinds(src: &str) -> Vec<TokenKind> {
+        lex(src).unwrap().into_iter().map(|t| t.kind).collect()
+    }
+
+    #[test]
+    fn directives_and_using() {
+        assert_eq!(
+            kinds("--init using io\n--run\n--end"),
+            vec![
+                Init,
+                Using,
+                Ident("io".into()),
+                Newline,
+                Run,
+                Newline,
+                End,
+                Eof
+            ]
+        );
+    }
+
+    #[test]
+    fn arithmetic_and_double_minus() {
+        assert_eq!(kinds("1 - -2"), vec![Int(1), Minus, Minus, Int(2), Eof]);
+        assert_eq!(
+            kinds("a--1"),
+            vec![Ident("a".into()), Minus, Minus, Int(1), Eof]
+        );
+        assert_eq!(
+            kinds("(3*4)/2+1"),
+            vec![
+                LParen,
+                Int(3),
+                Star,
+                Int(4),
+                RParen,
+                Slash,
+                Int(2),
+                Plus,
+                Int(1),
+                Eof
+            ]
+        );
+    }
+
+    #[test]
+    fn strings_with_escapes() {
+        assert_eq!(kinds(r#""a\n\"b\"""#), vec![Str("a\n\"b\"".into()), Eof]);
+        assert_eq!(kinds("\"你好\""), vec![Str("你好".into()), Eof]);
+    }
+
+    #[test]
+    fn comments_are_skipped() {
+        assert_eq!(
+            kinds("x // note\ny"),
+            vec![Ident("x".into()), Newline, Ident("y".into()), Eof]
+        );
+    }
+
+    #[test]
+    fn spans_track_line_and_column() {
+        let toks = lex("--run\n    io.print(1)").unwrap();
+        let io = &toks[2];
+        assert_eq!(io.kind, Ident("io".into()));
+        assert_eq!(io.span, Span::new(2, 5, 2));
+    }
+
+    #[test]
+    fn errors() {
+        let e = lex("x = 99999999999999999999").unwrap_err();
+        assert_eq!(e[0].code, "E0004");
+        assert_eq!(e[0].span.col, 5);
+        let e = lex("\"abc").unwrap_err();
+        assert_eq!(e[0].code, "E0002");
+        let e = lex("a $ b").unwrap_err();
+        assert_eq!((e[0].code, e[0].span.col), ("E0001", 3));
+        let e = lex("--start").unwrap_err();
+        assert_eq!(e[0].code, "E0005");
+        let e = lex(r#""\q""#).unwrap_err();
+        assert_eq!(e[0].code, "E0003");
+    }
+}

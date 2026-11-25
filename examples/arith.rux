@@ -1,0 +1,24 @@
+// 整數與四則運算範例
+--init using string
+--init using io
+
+--run
+    int a = 7
+    int b = 3
+    io.write("a + b = ")
+    io.print(a + b)
+    io.write("a - b = ")
+    io.print(a - b)
+    io.write("a * b = ")
+    io.print(a * b)
+    io.write("a / b = ")
+    io.print(a / b)
+    io.write("(a + b) * -2 = ")
+    io.print((a + b) * -2)
+
+    string name = "runX 編譯器"
+    io.write("位元組長度：")
+    io.print(string.len(name))
+    a = a * 1000000
+    io.print(a)
+--end
