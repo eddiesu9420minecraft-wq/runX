@@ -38,7 +38,7 @@
       }
     },
     "function-declaration": {
-      "comment": "name(params) -> type {   或   name -> type {   或   name {",
+      "comment": "name(params) -> type {   or   name -> type {   or   name {",
       "begin": "^\\s*(?!return\\b)([\\p{L}_][\\p{L}\\p{N}_]*)\\s*(?=(?:\\([^)]*\\))?\\s*(?:->\\s*[\\p{L}_][\\p{L}\\p{N}_]*)?\\s*\\{)",
       "beginCaptures": {
         "1": { "name": "entity.name.function.declaration.runx" }

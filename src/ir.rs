@@ -211,7 +211,10 @@ impl FnLowerer<'_> {
             TExprKind::FnCall { func, args } => {
                 let args: Vec<VReg> = args
                     .iter()
-                    .map(|a| self.expr(a).expect("型別檢查已保證參數有值"))
+                    .map(|a| {
+                        self.expr(a)
+                            .expect("type checking guarantees argument values")
+                    })
                     .collect();
                 let dst = self.fn_rets[*func].map(|t| self.vreg(t));
                 self.emit(Inst::Call {
@@ -251,7 +254,7 @@ impl FnLowerer<'_> {
         for s in body {
             match s {
                 TStmt::Let { local, value } | TStmt::Assign { local, value } => {
-                    let src = self.expr(value).expect("型別檢查已保證有值");
+                    let src = self.expr(value).expect("type checking guarantees a value");
                     self.emit(Inst::StoreLocal { local: *local, src });
                 }
                 TStmt::Expr(e) => {
@@ -262,7 +265,7 @@ impl FnLowerer<'_> {
                     self.emit(Inst::Ret { src });
                 }
                 TStmt::RunShell(cmd) => {
-                    let cmd = self.expr(cmd).expect("字串");
+                    let cmd = self.expr(cmd).expect("string value");
                     let dst = self.vreg(IrType::I64);
                     self.emit(Inst::Shell { dst, cmd });
                     self.emit(Inst::ExitOnFailure { status: dst });
@@ -282,7 +285,7 @@ fn lower_function(
         locals: f
             .locals
             .iter()
-            .map(|l| ir_type(l.ty).expect("變數不會是 void"))
+            .map(|l| ir_type(l.ty).expect("variables are never void"))
             .collect(),
         vregs: Vec::new(),
         body: Vec::new(),
@@ -298,7 +301,7 @@ fn lower_function(
         params: f
             .params
             .iter()
-            .map(|t| ir_type(*t).expect("參數不會是 void"))
+            .map(|t| ir_type(*t).expect("parameters are never void"))
             .collect(),
         ret: ir_type(f.ret),
         locals: l.locals,
@@ -324,7 +327,7 @@ pub fn lower(p: &TypedProgram) -> IrModule {
         locals: p
             .locals
             .iter()
-            .map(|l| ir_type(l.ty).expect("變數不會是 void"))
+            .map(|l| ir_type(l.ty).expect("variables are never void"))
             .collect(),
         vregs: Vec::new(),
         body: Vec::new(),

@@ -2,6 +2,8 @@
 
 **runX — Write simply. Run natively.**
 
+[English](README.en.md) · 繁體中文
+
 runX 是一門從零打造的原創程式語言，原始碼副檔名為 `.rux`。
 編譯器 **runxc** 以 Rust 撰寫，採用 **AOT（預先編譯）**：透過 [Cranelift](https://cranelift.dev/) 直接產生 x86_64 與 ARM64 的原生機器碼，連結成不依賴 C 執行期的極小原生執行檔。
 
@@ -234,11 +236,54 @@ auto_run = false
 | `--emit exe\|obj\|ir` | 輸出種類（單檔模式） |
 | `--linker <程式>` | 指定連結器 |
 | `-O <0\|1\|2>` | 最佳化等級（單檔模式預設 1） |
+| `--verbose` | 顯示所有編譯階段 |
+| `--quiet` | 隱藏一般編譯日誌（保留錯誤與程式輸出） |
+| `--debug` | 顯示詳細的編譯器除錯資訊 |
+| `--no-color` | 停用 ANSI 顏色（也支援 `NO_COLOR` 環境變數） |
 | `--version`、`--help` | 版本與說明 |
 
 - 編譯失敗時**絕不執行**舊的產物。
 - 目標與目前平台不同時，產物不會被執行，並顯示提示。
 - 結束碼：成功或被執行程式的結束碼；`1` 編譯／連結／設定錯誤；`2` 命令列參數錯誤。
+
+### 輸出語言與日誌
+
+runxc 的所有訊息（CLI、錯誤、警告、日誌）一律為英文。編譯器日誌與診斷訊息只寫到 **stderr**，格式為 `[ HH:MM:SS ] LEVEL Message`（本機時間、24 小時制）；程式本身的 `io.print`、`io.write` 與 Shell 輸出原樣寫到 stdout，不會加上時間戳，也不會影響中文輸出。
+
+```text
+[ 15:45:04 ] BUILD Compiling Demo v0.0.1 (main.rux) for x86_64-windows (x86_64, Windows), opt-level 2 (speed_and_size)
+[ 15:45:04 ] LINK  Linked with link.exe in 37.3 ms
+[ 15:45:04 ] OK    Built build\Demo.exe: 3,072 bytes (3.00 KiB), 47.0 ms total (compile 7.4 ms, link 37.3 ms)
+[ 15:45:04 ] RUN   Running build\Demo.exe
+你好，世界
+[ 15:45:04 ] EXIT  Process exited with code 0 in 9.4 ms
+```
+
+| 等級 | 顏色 | 用途 |
+| --- | --- | --- |
+| `INFO` | 藍 | 一般資訊 |
+| `BUILD` | 藍 | 編譯階段 |
+| `LINK` | 紫 | 連結階段 |
+| `OK` | 綠 | 成功 |
+| `WARN` | 黃 | 警告 |
+| `ERROR` | 紅 | 錯誤 |
+| `RUN` | 青 | 啟動原生程式 |
+| `EXIT` | 綠／紅 | 程式結束（結束碼 0 為綠色） |
+| `DEBUG` | 灰 | 除錯資訊（`--debug`） |
+
+時間、檔案大小、編譯與連結耗時、結束碼與執行耗時都是實際量測值。stderr 不是終端機（例如導向檔案或 CI）時自動停用顏色；`FORCE_COLOR=1` 可強制啟用。Windows 主控台會啟用 ANSI 虛擬終端處理，無法啟用時自動改為無色輸出。
+
+編譯錯誤採用 Rust 編譯器的格式：
+
+```text
+error[E0207]: cannot find variable `mesage` in this scope
+ --> main.rux:3:14
+  |
+3 |     io.print(mesage)
+  |              ^^^^^^
+
+[ 15:43:59 ] ERROR Could not compile `main.rux` due to 1 previous error
+```
 
 ## VS Code 擴充套件
 
@@ -334,14 +379,15 @@ Windows 上的記憶體用量尚未量測。
 ## 測試
 
 ```powershell
-cargo test                           # 116 個 Rust 測試
+cargo test                           # 129 個 Rust 測試
 cd editors\vscode; npm install; npm test   # 12 個擴充套件測試
 .\scripts\verify-cross.ps1 -Qemu ~/runx-tools/qemu/ex/usr/bin/qemu-aarch64
 ```
 
 | 測試 | 數量 | 內容 |
 | --- | ---: | --- |
-| 單元測試（`src/`） | 53 | 詞法、語法、型別檢查、IR、目標、`runx.toml`、產物驗證 |
+| 單元測試（`src/`） | 55 | 詞法、語法、型別檢查、IR、目標、`runx.toml`、產物驗證、日誌格式 |
+| 日誌（`tests/e2e_logging.rs`） | 11 | 日誌格式與時間、等級、`--quiet` / `--verbose` / `--debug`、顏色偵測與 `--no-color`、實際檔案大小、結束碼、stdout 不受影響 |
 | v0.0.1 端到端（`tests/e2e.rs`） | 23 | v0.0.1 的全部 47 個測試都保留並通過（24 個單元 + 23 個端到端） |
 | v0.0.2 端到端（`tests/e2e_v002.rs`） | 40 | 函數、作用域、ABI、`--run` 順序、舊語法相容、Shell、Unicode、無用程式碼移除、跨架構產物、`runx.toml`、`auto_run`、`--no-run`、結束碼、編譯失敗不執行舊產物、`clean` |
 | 跨架構（`tests/cross/`） | 10 個程式 | 6 個目標的目的檔與連結；Windows / Linux x86_64 / Linux ARM64 實際執行並比對輸出與結束碼 |
@@ -355,7 +401,8 @@ cd editors\vscode; npm install; npm test   # 12 個擴充套件測試
 
 - 連結後記錄 SHA-256（`<產物>.sha256`），執行前再次比對；同時驗證 PE / ELF / Mach-O 的基本結構與 CPU 架構。
 - 對暫時性的存取拒絕最多重試 30 次（約 15 秒）。
-- 產物消失、被修改或損毀時，會明確說明「可能是防毒軟體造成，並非編譯錯誤」。
+- 遇到存取拒絕時會先顯示 `WARN` 日誌，然後重試。
+- 產物消失、被修改或損毀時，會明確說明這可能是防毒軟體造成，並非編譯錯誤（英文訊息：`this is usually caused by antivirus software …, not by a compile error`）。
 - 不會關閉防毒軟體、不會修改排除清單，也不以加殼、混淆等方式規避偵測。若持續受影響，請自行在防毒軟體中確認或排除建置輸出目錄。
 
 ## 尚未完成的功能與限制
@@ -370,6 +417,7 @@ cd editors\vscode; npm install; npm test   # 12 個擴充套件測試
 - runxc 本身只在 Windows x64 上建置與測試過；WSL 中沒有 Rust 工具鏈，Linux 是以交叉編譯的產物驗證。
 - VS Code 擴充套件尚未在編輯器中手動驗證互動；沒有原生除錯功能。
 - Windows 上有輸出的程式會在執行期間把主控台字碼頁切換為 UTF-8，結束時還原。
+- 彩色日誌已透過強制顏色（`FORCE_COLOR`）與導向輸出測試，尚未在每一種終端機（Windows PowerShell 主控台、Windows Terminal、VS Code、Linux、macOS）以肉眼確認。
 
 ## 授權
 

@@ -1,7 +1,7 @@
 {
   "name": "runx-language-support",
   "displayName": "runX Language Support",
-  "description": "runX（.rux）語法高亮、自動補全、Hover、跳轉、大綱、runx.toml 提示，以及透過 runxc 建置與執行",
+  "description": "runX (.rux) syntax highlighting, completion, hover, go to definition, outline, runx.toml support, and building and running with runxc",
   "version": "0.0.2",
   "publisher": "runx",
   "license": "MIT",
@@ -25,7 +25,7 @@
   "capabilities": {
     "untrustedWorkspaces": {
       "supported": "limited",
-      "description": "在未受信任的工作區中，runX 只提供語法高亮與編輯功能；不會建置或執行原生程式與 Shell 指令，也不會使用工作區設定中的 runx.compilerPath。",
+      "description": "In untrusted workspaces runX only provides highlighting and editing features: it never builds or runs native programs or shell commands, and ignores the workspace value of runx.compilerPath.",
       "restrictedConfigurations": [
         "runx.compilerPath"
       ]
@@ -79,7 +79,7 @@
         "properties": {
           "command": {
             "type": "string",
-            "description": "runxc 子指令"
+            "description": "runxc subcommand"
           }
         }
       }
@@ -148,12 +148,12 @@
           "type": "string",
           "default": "runxc",
           "scope": "machine-overridable",
-          "description": "runxc 編譯器的路徑（未受信任的工作區不會採用工作區層級的設定）。"
+          "description": "Path to the runxc compiler (workspace-level values are ignored in untrusted workspaces)."
         },
         "runx.diagnostics.onType": {
           "type": "boolean",
           "default": true,
-          "description": "輸入時以 runxc check 即時檢查錯誤（只檢查，不建置也不執行）。"
+          "description": "Check for errors with `runxc check` while typing (checks only; never builds or runs)."
         }
       }
     }

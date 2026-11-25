@@ -57,7 +57,7 @@ impl OptLevel {
         }
     }
 
-    fn cranelift_name(self) -> &'static str {
+    pub fn cranelift_name(self) -> &'static str {
         match self {
             OptLevel::None => "none",
             OptLevel::Speed => "speed",
@@ -98,7 +98,7 @@ impl Gen {
     ) -> Result<FuncId, String> {
         self.module
             .declare_function(name, linkage, sig)
-            .map_err(err("宣告函式失敗"))
+            .map_err(err("failed to declare function"))
     }
 
     /// 宣告（或取得已宣告的）外部函式。
@@ -148,7 +148,7 @@ impl Gen {
         }
         self.module
             .define_function(id, &mut self.ctx)
-            .map_err(err("產生機器碼失敗"))?;
+            .map_err(err("failed to generate machine code"))?;
         self.module.clear_context(&mut self.ctx);
         Ok(())
     }
@@ -158,14 +158,14 @@ impl Gen {
         let id = self
             .module
             .declare_anonymous_data(false, false)
-            .map_err(err("宣告資料失敗"))?;
+            .map_err(err("failed to declare data"))?;
         let mut d = DataDescription::new();
         let mut contents = bytes.to_vec();
         contents.push(0);
         d.define(contents.into_boxed_slice());
         self.module
             .define_data(id, &d)
-            .map_err(err("定義資料失敗"))?;
+            .map_err(err("failed to define data"))?;
         Ok(id)
     }
 
@@ -174,12 +174,12 @@ impl Gen {
         let id = self
             .module
             .declare_anonymous_data(true, false)
-            .map_err(err("宣告資料失敗"))?;
+            .map_err(err("failed to declare data"))?;
         let mut d = DataDescription::new();
         d.define_zeroinit(size);
         self.module
             .define_data(id, &d)
-            .map_err(err("定義資料失敗"))?;
+            .map_err(err("failed to define data"))?;
         Ok(id)
     }
 }
@@ -233,7 +233,7 @@ impl BodyCx<'_> {
                     .map(|_| {
                         let v = b.declare_var(i64t);
                         let init = if i < n_params {
-                            param_vals.next().expect("參數數量一致")
+                            param_vals.next().expect("parameter count matches")
                         } else {
                             b.ins().iconst(i64t, 0)
                         };
@@ -279,7 +279,9 @@ impl BodyCx<'_> {
                             let ok = b.create_block();
                             b.ins().brif(r, ok, &[], fail, &[]);
                             b.switch_to_block(fail);
-                            let msg = rt.div_msg.expect("有除法時會產生訊息");
+                            let msg = rt
+                                .div_msg
+                                .expect("division message is emitted when division is used");
                             rt.write_data(b, m, STDERR, msg, DIV_ZERO_MSG.len());
                             let code = b.ins().iconst(types::I32, 1);
                             rt.exit(b, m, code);
@@ -398,11 +400,11 @@ impl Uses {
 
 /// 將 IR 編譯成指定目標的目的檔位元組。
 pub fn compile_object(ir: &IrModule, target: Target, opt: OptLevel) -> Result<Vec<u8>, String> {
-    let triple = Triple::from_str(target.triple()).map_err(err("無效的 target triple"))?;
+    let triple = Triple::from_str(target.triple()).map_err(err("invalid target triple"))?;
     let mut flags = settings::builder();
     flags
         .set("opt_level", opt.cranelift_name())
-        .map_err(err("設定失敗"))?;
+        .map_err(err("invalid Cranelift setting"))?;
     // macOS 要求位置無關程式碼；Windows 與 Linux（靜態連結）使用絕對位址即可。
     flags
         .set(
@@ -413,13 +415,13 @@ pub fn compile_object(ir: &IrModule, target: Target, opt: OptLevel) -> Result<Ve
                 "false"
             },
         )
-        .map_err(err("設定失敗"))?;
+        .map_err(err("invalid Cranelift setting"))?;
     let isa = isa::lookup(triple)
-        .map_err(err("Cranelift 不支援此目標"))?
+        .map_err(err("target not supported by Cranelift"))?
         .finish(settings::Flags::new(flags))
-        .map_err(err("建立 ISA 失敗"))?;
-    let builder =
-        ObjectBuilder::new(isa, "runx", default_libcall_names()).map_err(err("建立目的檔失敗"))?;
+        .map_err(err("failed to create the target ISA"))?;
+    let builder = ObjectBuilder::new(isa, "runx", default_libcall_names())
+        .map_err(err("failed to create the object file"))?;
     let mut g = Gen {
         module: ObjectModule::new(builder),
         ctx: Context::new(),
@@ -501,10 +503,38 @@ pub fn compile_object(ir: &IrModule, target: Target, opt: OptLevel) -> Result<Ve
     if target.os == Os::Linux {
         runtime::patch_linux_stubs(&mut product, target.arch, rt, main)?;
     }
-    product.emit().map_err(err("輸出目的檔失敗"))
+    product
+        .emit()
+        .map_err(err("failed to write the object file"))
 }
 
 /// 呼叫後不會返回的函式（exit）之後，用 trap 結束目前的區塊。
 fn unreachable_after_call(b: &mut FunctionBuilder) {
     b.ins().trap(TrapCode::unwrap_user(1));
+}
+
+/// Human-readable summary of which runtime pieces a module needs (for `--debug`).
+pub fn describe_runtime(ir: &IrModule) -> String {
+    let u = Uses::scan(ir);
+    let mut parts = Vec::new();
+    if u.write_all() {
+        parts.push("write");
+    }
+    if u.write_i64 {
+        parts.push("print_i64");
+    }
+    if u.div {
+        parts.push("div-by-zero check");
+    }
+    if u.shell {
+        parts.push("shell");
+    }
+    if u.exit() {
+        parts.push("exit");
+    }
+    if parts.is_empty() {
+        "none".to_string()
+    } else {
+        parts.join(", ")
+    }
 }

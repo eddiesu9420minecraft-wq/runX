@@ -819,7 +819,7 @@ pub(crate) fn patch_linux_stubs(
     let sym_of = |id: FuncId| {
         product.functions[id]
             .map(|(s, _)| s)
-            .ok_or_else(|| "找不到符號".to_string())
+            .ok_or_else(|| "symbol not found".to_string())
     };
     let main_sym = sym_of(main)?;
     let mut stubs = Vec::new();
@@ -863,6 +863,6 @@ pub(crate) fn patch_linux_stubs(
             },
         },
     )
-    .map_err(err("加入重定位失敗"))?;
+    .map_err(err("failed to add relocation"))?;
     Ok(())
 }

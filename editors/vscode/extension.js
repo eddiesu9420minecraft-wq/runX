@@ -47,7 +47,7 @@ function runCheck(args, cwd) {
   return new Promise((resolve) => {
     cp.execFile(compilerPath(), args, { cwd, timeout: 15000, windowsHide: true }, (err, stdout) => {
       if (err && err.code === 'ENOENT') {
-        resolve({ error: `找不到 runxc（${compilerPath()}）。請安裝 runxc 或設定 runx.compilerPath。` });
+        resolve({ error: `runX: cannot find the runxc compiler (${compilerPath()}). Install runxc or set "runx.compilerPath".` });
         return;
       }
       try {
@@ -64,7 +64,8 @@ function toDiagnostic(d) {
   const col = Math.max(0, (d.column || 1) - 1);
   const range = new vscode.Range(line, col, line, col + Math.max(1, d.length || 1));
   const sev = d.severity === 'warning' ? vscode.DiagnosticSeverity.Warning : vscode.DiagnosticSeverity.Error;
-  const diag = new vscode.Diagnostic(range, d.message, sev);
+  const message = d.help ? `${d.message}\nhelp: ${d.help}` : d.message;
+  const diag = new vscode.Diagnostic(range, message, sev);
   diag.code = d.code;
   diag.source = 'runxc';
   return diag;
@@ -140,11 +141,11 @@ const providers = {
       }
       for (const m of info.mains) {
         const range = new vscode.Range(m.line, 0, m.endLine, doc.lineAt(m.endLine).text.length);
-        out.push(new vscode.DocumentSymbol('--main', '主要程式區塊', vscode.SymbolKind.Namespace, range, range));
+        out.push(new vscode.DocumentSymbol('--main', 'main block', vscode.SymbolKind.Namespace, range, range));
       }
       for (const r of info.runs) {
         const range = new vscode.Range(r.line, 0, r.line, doc.lineAt(r.line).text.length);
-        out.push(new vscode.DocumentSymbol(`--run ${r.target}`, '執行指令', vscode.SymbolKind.Event, range, range));
+        out.push(new vscode.DocumentSymbol(`--run ${r.target}`, 'run directive', vscode.SymbolKind.Event, range, range));
       }
       return out.sort((a, b) => a.range.start.line - b.range.start.line);
     },
@@ -166,15 +167,15 @@ const providers = {
       const md = new vscode.MarkdownString();
       if (fn) {
         md.appendCodeblock(signature(fn), 'runx');
-        md.appendMarkdown(fn.ret ? `回傳 \`${fn.ret}\`` : '無回傳值（void）');
+        md.appendMarkdown(fn.ret ? `Returns \`${fn.ret}\`` : 'Returns nothing (void)');
       } else if (w.library && LIBRARIES[w.library] && LIBRARIES[w.library][w.word]) {
         const b = LIBRARIES[w.library][w.word];
         md.appendCodeblock(b.signature, 'runx');
-        md.appendMarkdown(`${b.doc}\n\n需要 \`--init using ${w.library}\``);
+        md.appendMarkdown(`${b.doc}\n\nRequires \`--init using ${w.library}\``);
       } else if (!w.library && GLOBALS[w.word]) {
         const g = GLOBALS[w.word];
         md.appendCodeblock(g.signature, 'runx');
-        md.appendMarkdown(`${g.doc}\n\n需要 \`--init using ${g.library}\``);
+        md.appendMarkdown(`${g.doc}\n\nRequires \`--init using ${g.library}\``);
       } else {
         return null;
       }
@@ -262,7 +263,7 @@ const providers = {
 function requireTrust() {
   if (vscode.workspace.isTrusted) return true;
   vscode.window.showWarningMessage(
-    'runX：這個工作區尚未受信任，為了安全不會建置或執行原生程式與 Shell 指令。請先在 VS Code 中信任此工作區。'
+    'runX: this workspace is not trusted, so runX will not build or run native programs or shell commands. Trust the workspace to enable Build and Run.'
   );
   return false;
 }
@@ -305,7 +306,7 @@ async function build(mode) {
   if (!requireTrust()) return;
   const file = await activeRuxFile();
   if (!file) {
-    vscode.window.showInformationMessage('runX：請先開啟 .rux 檔案或 runx.toml');
+    vscode.window.showInformationMessage('runX: open a .rux file or runx.toml first');
     return;
   }
   const target = selectedTarget();
@@ -333,7 +334,7 @@ async function build(mode) {
     target === 'native' ||
     target === `${process.arch === 'arm64' ? 'aarch64' : 'x86_64'}-${{ win32: 'windows', linux: 'linux', darwin: 'macos' }[process.platform]}`;
   if (!native) {
-    vscode.window.showWarningMessage(`runX：${target} 的產物無法在目前平台執行，因此不會啟動`);
+    vscode.window.showWarningMessage(`runX: not running the program; it was built for ${target}, which cannot run on this machine`);
     return;
   }
   const run = new vscode.Task(
@@ -350,7 +351,7 @@ async function build(mode) {
 
 async function selectTargetCommand() {
   const picked = await vscode.window.showQuickPick(manifest.TARGETS, {
-    placeHolder: `目前：${selectedTarget()}（native = 使用 runx.toml 的 build.target 或目前平台）`,
+    placeHolder: `Current: ${selectedTarget()} (native = build.target from runx.toml, or the host platform)`,
   });
   if (!picked) return;
   await context.workspaceState.update(TARGET_KEY, picked);
@@ -359,7 +360,7 @@ async function selectTargetCommand() {
 
 function updateStatus() {
   statusItem.text = `$(target) runX: ${selectedTarget()}`;
-  statusItem.tooltip = 'runX：選擇目標架構';
+  statusItem.tooltip = 'runX: select the target platform and CPU architecture';
   statusItem.command = 'runx.selectTarget';
   const doc = vscode.window.activeTextEditor && vscode.window.activeTextEditor.document;
   if (doc && (doc.languageId === 'runx' || doc.languageId === 'runx-toml')) statusItem.show();

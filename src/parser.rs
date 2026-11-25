@@ -63,7 +63,7 @@ impl Parser {
     fn unexpected(&self, expected: &str) -> Diagnostic {
         Diagnostic::new(
             "E0101",
-            format!("預期 {expected}，但遇到 {}", self.peek().describe()),
+            format!("expected {expected}, found {}", self.peek().describe()),
             self.span(),
         )
     }
@@ -155,7 +155,7 @@ impl Parser {
                 Ok(())
             }
             TokenKind::Eof => Ok(()),
-            _ => Err(self.unexpected("換行")),
+            _ => Err(self.unexpected("newline")),
         }
     }
 
@@ -179,7 +179,7 @@ impl Parser {
                     if seen_item {
                         self.errors.push(Diagnostic::new(
                             "E0105",
-                            "`--init` 必須寫在所有函數、`--run` 與 `--main` 之前",
+                            "`--init` must come before all functions, `--run` and `--main`",
                             start,
                         ));
                     }
@@ -201,11 +201,14 @@ impl Parser {
                     self.bump();
                     if matches!(self.peek(), TokenKind::Newline | TokenKind::Eof) {
                         // v0.0.1 的多行 `--run` … `--end`
-                        self.warnings.push(Diagnostic::warning(
-                            "W0001",
-                            "`--run` … `--end` 多行區塊已淘汰，請改用 `--main` … `--end`",
-                            start,
-                        ));
+                        self.warnings.push(
+                            Diagnostic::warning(
+                                "W0001",
+                                "the multi-line `--run` … `--end` block is deprecated",
+                                start,
+                            )
+                            .with_help("use `--main` … `--end` instead"),
+                        );
                         self.main_block(&mut program, &mut main_span, start, true);
                     } else {
                         match self.run_directive(start) {
@@ -230,28 +233,32 @@ impl Parser {
                 TokenKind::End => {
                     self.errors.push(Diagnostic::new(
                         "E0101",
-                        "多出來的 `--end`（前面沒有 `--main`）",
+                        "unexpected `--end` without a matching `--main`",
                         start,
                     ));
                     self.bump();
                 }
                 _ => {
-                    self.errors.push(Diagnostic::new(
-                        "E0104",
-                        "陳述句必須寫在 `--main` 區塊或函數內（頂層只能放 `--init`、`--run`、`--main` 與函數宣告）",
-                        start,
-                    ));
+                    self.errors.push(
+                        Diagnostic::new(
+                            "E0104",
+                            "statements must be inside a `--main` block or a function body",
+                            start,
+                        )
+                        .with_help(
+                            "only `--init`, `--run`, `--main` and function declarations are allowed at the top level",
+                        ),
+                    );
                     self.recover_item();
                 }
             }
         }
 
         if program.entry.is_empty() && self.errors.is_empty() {
-            self.errors.push(Diagnostic::new(
-                "E0102",
-                "程式沒有任何執行指令：請加上 `--main` … `--end` 區塊或 `--run <函數>`",
-                self.span(),
-            ));
+            self.errors.push(
+                Diagnostic::new("E0102", "program has nothing to run", self.span())
+                    .with_help("add a `--main` … `--end` block or a `--run <function>` directive"),
+            );
         }
         program.warnings = std::mem::take(&mut self.warnings);
         program
@@ -266,14 +273,17 @@ impl Parser {
         legacy: bool,
     ) {
         if let Some(first) = *main_span {
-            self.errors.push(Diagnostic::new(
-                "E0106",
-                format!(
-                    "每份程式最多只能有一個 `--main` 區塊（第一個在第 {} 行）",
+            self.errors.push(
+                Diagnostic::new(
+                    "E0106",
+                    "a program can have at most one `--main` block",
+                    start,
+                )
+                .with_help(format!(
+                    "the first `--main` block is on line {}",
                     first.line
-                ),
-                start,
-            ));
+                )),
+            );
         }
         if let Err(e) = self.end_of_line() {
             self.errors.push(e);
@@ -303,9 +313,11 @@ impl Parser {
                 }
                 TokenKind::Eof => {
                     let (code, msg) = match (closer, legacy) {
-                        (Closer::End, true) => ("E0103", "`--run` 區塊缺少結尾的 `--end`"),
-                        (Closer::End, false) => ("E0103", "`--main` 區塊缺少結尾的 `--end`"),
-                        (Closer::Brace, _) => ("E0109", "函數缺少結尾的 `}`"),
+                        (Closer::End, true) => ("E0103", "unclosed `--run` block: missing `--end`"),
+                        (Closer::End, false) => {
+                            ("E0103", "unclosed `--main` block: missing `--end`")
+                        }
+                        (Closer::Brace, _) => ("E0109", "unclosed function body: missing `}`"),
                     };
                     self.errors.push(Diagnostic::new(code, msg, start));
                     return body;
@@ -313,7 +325,7 @@ impl Parser {
                 TokenKind::Init => {
                     self.errors.push(Diagnostic::new(
                         "E0105",
-                        "`--init` 必須寫在所有函數、`--run` 與 `--main` 之前",
+                        "`--init` must come before all functions, `--run` and `--main`",
                         self.span(),
                     ));
                     self.bump();
@@ -322,14 +334,14 @@ impl Parser {
                 TokenKind::Run | TokenKind::Main => {
                     self.errors.push(Diagnostic::new(
                         "E0101",
-                        format!("{} 不能寫在區塊內", self.peek().describe()),
+                        format!("{} is not allowed inside a block", self.peek().describe()),
                         self.span(),
                     ));
                     self.bump();
                     self.recover_line();
                 }
                 TokenKind::End | TokenKind::RBrace => {
-                    self.errors.push(self.unexpected("陳述句"));
+                    self.errors.push(self.unexpected("a statement"));
                     self.bump();
                 }
                 _ => match self.stmt() {
@@ -346,7 +358,7 @@ impl Parser {
     fn init(&mut self) -> PResult<InitDirective> {
         let start = self.bump().span; // --init
         self.expect(TokenKind::Using, "`using`")?;
-        let library = self.ident("函式庫名稱")?;
+        let library = self.ident("a library name")?;
         let span = start.to(library.span);
         self.end_of_line()?;
         Ok(InitDirective { library, span })
@@ -358,8 +370,11 @@ impl Parser {
         if !matches!(target.kind, ExprKind::Var(_) | ExprKind::FnCall { .. }) {
             return Err(Diagnostic::new(
                 "E0108",
-                "`--run` 只能執行函數（例如 `--run main`、`--run add(1, 2)`）或 Shell 指令（`--run shell(\"…\")`）；多行程式請使用 `--main` … `--end`",
+                "`--run` can only run a function or a shell command",
                 target.span,
+            )
+            .with_help(
+                "use `--run main`, `--run add(1, 2)` or `--run shell(\"…\")`; put other statements in a `--main` … `--end` block",
             ));
         }
         let span = start.to(target.span);
@@ -368,14 +383,14 @@ impl Parser {
     }
 
     fn function(&mut self) -> PResult<FunctionDecl> {
-        let name = self.ident("函數名稱")?;
+        let name = self.ident("a function name")?;
         let mut params = Vec::new();
         if *self.peek() == TokenKind::LParen {
             self.bump();
             if *self.peek() != TokenKind::RParen {
                 loop {
-                    let ty = self.ident("參數型別")?;
-                    let pname = self.ident("參數名稱")?;
+                    let ty = self.ident("a parameter type")?;
+                    let pname = self.ident("a parameter name")?;
                     params.push(Param { ty, name: pname });
                     if *self.peek() == TokenKind::Comma {
                         self.bump();
@@ -384,11 +399,11 @@ impl Parser {
                     }
                 }
             }
-            self.expect(TokenKind::RParen, "`)` 或 `,`")?;
+            self.expect(TokenKind::RParen, "`)` or `,`")?;
         }
         let ret = if *self.peek() == TokenKind::Arrow {
             self.bump();
-            Some(self.ident("回傳型別")?)
+            Some(self.ident("a return type")?)
         } else {
             None
         };
@@ -422,14 +437,14 @@ impl Parser {
                 Stmt::Return { value, span }
             }
             (TokenKind::Ident(_), TokenKind::Ident(_)) => {
-                let ty = self.ident("型別")?;
-                let name = self.ident("變數名稱")?;
+                let ty = self.ident("a type")?;
+                let name = self.ident("a variable name")?;
                 self.expect(TokenKind::Assign, "`=`")?;
                 let value = self.expr()?;
                 Stmt::VarDecl { ty, name, value }
             }
             (TokenKind::Ident(_), TokenKind::Assign) => {
-                let name = self.ident("變數名稱")?;
+                let name = self.ident("a variable name")?;
                 self.bump();
                 let value = self.expr()?;
                 Stmt::Assign { name, value }
@@ -496,7 +511,7 @@ impl Parser {
                 }
             }
         }
-        let close = self.expect(TokenKind::RParen, "`)` 或 `,`")?;
+        let close = self.expect(TokenKind::RParen, "`)` or `,`")?;
         Ok((args, close))
     }
 
@@ -523,7 +538,7 @@ impl Parser {
                     TokenKind::Dot => {
                         self.bump();
                         let library = Ident { name, span };
-                        let function = self.ident("函式名稱")?;
+                        let function = self.ident("a function name")?;
                         let (args, close) = self.args()?;
                         Ok(Expr {
                             kind: ExprKind::Call {
@@ -557,7 +572,7 @@ impl Parser {
                     span: span.to(close.span),
                 })
             }
-            _ => Err(self.unexpected("運算式")),
+            _ => Err(self.unexpected("an expression")),
         }
     }
 }

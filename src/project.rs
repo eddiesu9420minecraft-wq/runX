@@ -67,7 +67,7 @@ pub struct Project {
 
 impl Project {
     pub fn opt(&self) -> OptLevel {
-        OptLevel::from_level(self.opt_level).expect("已驗證")
+        OptLevel::from_level(self.opt_level).expect("validated")
     }
 }
 
@@ -90,7 +90,7 @@ pub fn find_manifest(start: &Path) -> Option<PathBuf> {
 /// 讀取並驗證 `runx.toml`。
 pub fn load(manifest: &Path) -> Result<Project, String> {
     let text = std::fs::read_to_string(manifest)
-        .map_err(|e| format!("無法讀取 `{}`：{e}", manifest.display()))?;
+        .map_err(|e| format!("cannot read `{}`: {e}", manifest.display()))?;
     parse(&text, manifest)
 }
 
@@ -106,7 +106,7 @@ pub fn parse(text: &str, manifest: &Path) -> Result<Project, String> {
             })
             .unwrap_or_default();
         format!(
-            "`{file}{at}` 設定錯誤：{}\n可用的設定：[project] name、version、entry；[build] target、output、optimization、auto_run",
+            "invalid configuration in `{file}{at}`: {}\n  = help: supported keys are [project] name, version, entry and [build] target, output, optimization, auto_run",
             e.message().trim()
         )
     })?;
@@ -122,23 +122,23 @@ pub fn parse(text: &str, manifest: &Path) -> Result<Project, String> {
 
     let name = raw.project.name.trim().to_string();
     if name.is_empty() {
-        return Err(format!("`{file}`：project.name 不能是空字串"));
+        return Err(format!("`{file}`: `project.name` must not be empty"));
     }
     let version = raw.project.version.unwrap_or_else(|| "0.0.1".into());
     let entry = raw.project.entry.unwrap_or_else(|| "main.rux".into());
     if !entry.ends_with(".rux") {
         return Err(format!(
-            "`{file}`：project.entry 必須是 .rux 檔案（目前是 `{entry}`）"
+            "`{file}`: `project.entry` must be a `.rux` file (found `{entry}`)"
         ));
     }
 
     let target = match raw.build.target.as_deref() {
         None | Some("native") => Target::host().ok_or_else(|| {
-            format!("`{file}`：無法判斷目前平台，請把 build.target 設為明確的目標")
+            format!("`{file}`: cannot detect the host platform; set `build.target` explicitly")
         })?,
         Some(t) => t
             .parse::<Target>()
-            .map_err(|e| format!("`{file}`：build.target {e}（或使用 \"native\"）"))?,
+            .map_err(|e| format!("`{file}`: invalid `build.target`: {e} (or use \"native\")"))?,
     };
 
     let opt_level = match raw.build.optimization {
@@ -146,7 +146,7 @@ pub fn parse(text: &str, manifest: &Path) -> Result<Project, String> {
         Some(n @ 0..=2) => n as u8,
         Some(n) => {
             return Err(format!(
-                "`{file}`：build.optimization 為 {n}，只支援 0、1、2（分別對應 Cranelift 的 opt_level none、speed、speed_and_size）"
+                "`{file}`: unsupported `build.optimization` value {n}\n  = help: use 0, 1 or 2 (Cranelift opt_level `none`, `speed`, `speed_and_size`)"
             ));
         }
     };
@@ -156,16 +156,16 @@ pub fn parse(text: &str, manifest: &Path) -> Result<Project, String> {
         .output
         .unwrap_or_else(|| format!("build/{name}{}", target.exe_suffix()));
     if output.trim().is_empty() {
-        return Err(format!("`{file}`：build.output 不能是空字串"));
+        return Err(format!("`{file}`: `build.output` must not be empty"));
     }
-    let entry_path = root.join(&entry);
-    let output_path = root.join(&output);
+    let entry_path = join_relative(&root, &entry);
+    let output_path = join_relative(&root, &output);
     if output.ends_with(".rux")
         || output_path == entry_path
         || output_path.file_name().is_some_and(|n| n == MANIFEST)
     {
         return Err(format!(
-            "`{file}`：build.output（`{output}`）不能指向原始碼或設定檔"
+            "`{file}`: `build.output` (`{output}`) must not point to a source file or to the manifest"
         ));
     }
 
@@ -181,11 +181,22 @@ pub fn parse(text: &str, manifest: &Path) -> Result<Project, String> {
     })
 }
 
+/// Join a manifest path (written with `/` or `\`) onto the project root using native separators.
+fn join_relative(root: &Path, rel: &str) -> PathBuf {
+    let p = Path::new(rel);
+    if p.is_absolute() {
+        return p.to_path_buf();
+    }
+    rel.split(['/', '\\'])
+        .filter(|c| !c.is_empty() && *c != ".")
+        .fold(root.to_path_buf(), |acc, c| acc.join(c))
+}
+
 /// 新專案的 `main.rux`。
 pub fn template_source(name: &str) -> String {
     let name = name.replace(['\n', '\r'], " ");
     format!(
-        "// {name}：runX 專案\n--init using io\n\n--main\n    io.print(\"Hello, runX!\")\n--end\n"
+        "// {name}: a runX project\n--init using io\n\n--main\n    io.print(\"Hello, runX!\")\n--end\n"
     )
 }
 
@@ -199,7 +210,7 @@ pub fn template_manifest(name: &str) -> String {
     ))
     .to_string();
     format!(
-        "[project]\nname = {quoted}\nversion = \"0.0.1\"\nentry = \"main.rux\"\n\n[build]\n# \"native\" 或 x86_64-windows、aarch64-windows、x86_64-linux、aarch64-linux、x86_64-macos、aarch64-macos\ntarget = \"native\"\noutput = {output}\n# 0 = none、1 = speed、2 = speed_and_size（Cranelift opt_level）\noptimization = 2\n# 建置成功後是否自動執行產生的原生程式\nauto_run = false\n"
+        "[project]\nname = {quoted}\nversion = \"0.0.1\"\nentry = \"main.rux\"\n\n[build]\n# \"native\" or one of x86_64-windows, aarch64-windows, x86_64-linux, aarch64-linux, x86_64-macos, aarch64-macos\ntarget = \"native\"\noutput = {output}\n# 0 = none, 1 = speed, 2 = speed_and_size (Cranelift opt_level)\noptimization = 2\n# run the native executable after a successful `runxc build`\nauto_run = false\n"
     )
 }
 
@@ -223,7 +234,7 @@ pub fn validate_new_name(name: &str) -> Result<(), String> {
         || name.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|'])
     {
         return Err(format!(
-            "專案名稱 `{name}` 無效：只能是單一資料夾名稱，不能包含路徑分隔符號或 : * ? \" < > |"
+            "invalid project name `{name}`: it must be a single directory name without path separators or any of : * ? \" < > |"
         ));
     }
     Ok(())
@@ -255,7 +266,7 @@ mod tests {
         assert_eq!(pr.entry, Path::new("/proj").join("main.rux"));
         assert_eq!(Some(pr.target), Target::host());
         assert_eq!(pr.opt_level, 2);
-        assert!(!pr.auto_run, "auto_run 預設必須是 false");
+        assert!(!pr.auto_run, "auto_run must default to false");
         assert!(pr.output.starts_with(Path::new("/proj").join("build")));
     }
 

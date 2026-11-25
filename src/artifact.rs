@@ -78,13 +78,13 @@ pub fn verify_structure(bytes: &[u8], target: Target) -> Result<(), String> {
     match target.os {
         Os::Windows => {
             if bytes.get(0..2) != Some(b"MZ") {
-                return Err("缺少 PE 的 `MZ` 檔頭".into());
+                return Err("missing PE `MZ` header".into());
             }
-            let pe = u32le(0x3c).ok_or("PE 檔頭位移超出檔案範圍")? as usize;
+            let pe = u32le(0x3c).ok_or("PE header offset is out of bounds")? as usize;
             if bytes.get(pe..pe + 4) != Some(b"PE\0\0") {
-                return Err("缺少 `PE\\0\\0` 簽章".into());
+                return Err("missing `PE\\0\\0` signature".into());
             }
-            let machine = u16le(pe + 4).ok_or("PE 檔頭不完整")?;
+            let machine = u16le(pe + 4).ok_or("truncated PE header")?;
             let want = if target.arch == Arch::X86_64 {
                 0x8664
             } else {
@@ -92,38 +92,40 @@ pub fn verify_structure(bytes: &[u8], target: Target) -> Result<(), String> {
             };
             if machine != want {
                 return Err(format!(
-                    "PE 機器類型為 0x{machine:04x}，預期 {arch_name}（0x{want:04x}）"
+                    "PE machine type is 0x{machine:04x}, expected {arch_name} (0x{want:04x})"
                 ));
             }
         }
         Os::Linux => {
             if bytes.get(0..4) != Some(b"\x7fELF") || bytes.get(4) != Some(&2) {
-                return Err("不是 64 位元 ELF 檔案".into());
+                return Err("not a 64-bit ELF file".into());
             }
-            let kind = u16le(16).ok_or("ELF 檔頭不完整")?;
+            let kind = u16le(16).ok_or("truncated ELF header")?;
             if kind != 2 {
-                return Err(format!("ELF 類型為 {kind}，預期 2（可執行檔）"));
+                return Err(format!("ELF type is {kind}, expected 2 (executable)"));
             }
-            let machine = u16le(18).ok_or("ELF 檔頭不完整")?;
+            let machine = u16le(18).ok_or("truncated ELF header")?;
             let want = if target.arch == Arch::X86_64 { 62 } else { 183 };
             if machine != want {
                 return Err(format!(
-                    "ELF 機器類型為 {machine}，預期 {arch_name}（{want}）"
+                    "ELF machine type is {machine}, expected {arch_name} ({want})"
                 ));
             }
         }
         Os::MacOs => {
             if u32le(0) != Some(0xfeed_facf) {
-                return Err("不是 64 位元 Mach-O 檔案".into());
+                return Err("not a 64-bit Mach-O file".into());
             }
-            let cpu = u32le(4).ok_or("Mach-O 檔頭不完整")?;
+            let cpu = u32le(4).ok_or("truncated Mach-O header")?;
             let want = if target.arch == Arch::X86_64 {
                 0x0100_0007
             } else {
                 0x0100_000c
             };
             if cpu != want {
-                return Err(format!("Mach-O CPU 類型為 0x{cpu:08x}，預期 {arch_name}"));
+                return Err(format!(
+                    "Mach-O CPU type is 0x{cpu:08x}, expected {arch_name}"
+                ));
             }
         }
     }
@@ -151,30 +153,29 @@ fn is_transient(e: &std::io::Error) -> bool {
     e.kind() == ErrorKind::PermissionDenied || matches!(e.raw_os_error(), Some(5) | Some(32))
 }
 
-const AV_HINT: &str = "這通常是防毒軟體（例如 Trend Micro PC-cillin）造成的，並非 runxc 的編譯錯誤；\
-請在防毒軟體的隔離區確認，必要時自行將建置輸出目錄加入排除清單後重新建置";
+const AV_HINT: &str = "\n  = note: this is usually caused by antivirus software (e.g. Trend Micro PC-cillin), not by a compile error\n  = help: check the antivirus quarantine; if necessary, exclude the build output directory yourself and rebuild";
 
 /// 檢查產物：存在、結構正確、SHA-256 與建置時一致。
 pub fn check_integrity(exe: &Path, target: Target, expected: Option<&str>) -> Result<(), String> {
     if !exe.exists() {
         return Err(format!(
-            "找不到執行檔 `{}`：它在建置後消失了，可能已被隔離。{AV_HINT}",
+            "executable `{}` disappeared after it was built; it may have been quarantined{AV_HINT}",
             exe.display()
         ));
     }
     let bytes = read_with_retry(exe)
-        .map_err(|e| format!("無法讀取執行檔 `{}`（{e}）。{AV_HINT}", exe.display()))?;
+        .map_err(|e| format!("cannot read executable `{}`: {e}{AV_HINT}", exe.display()))?;
     if let Some(hash) = expected {
         let actual = sha256_hex(&bytes);
         if actual != hash {
             return Err(format!(
-                "執行檔 `{}` 在建置後被修改（SHA-256 不符：建置時 {hash}，目前 {actual}）。{AV_HINT}",
+                "executable `{}` was modified after it was built (SHA-256 mismatch: built {hash}, now {actual}){AV_HINT}",
                 exe.display()
             ));
         }
     }
     verify_structure(&bytes, target)
-        .map_err(|e| format!("執行檔 `{}` 已損壞：{e}。{AV_HINT}", exe.display()))
+        .map_err(|e| format!("executable `{}` is damaged: {e}{AV_HINT}", exe.display()))
 }
 
 /// 沒有結束碼（Unix 上被訊號終止）時，依 Shell 慣例回報 128 + 訊號編號。
@@ -192,27 +193,38 @@ fn signal_code(status: &std::process::ExitStatus) -> i32 {
 }
 
 /// 執行產物並回傳結束碼。執行前會再次檢查完整性；暫時性的存取拒絕會有限次數重試。
-pub fn run(exe: &Path, target: Target, expected: Option<&str>) -> Result<i32, String> {
+///
+/// Returns the exit code and the measured wall-clock run time of the process.
+pub fn run(exe: &Path, target: Target, expected: Option<&str>) -> Result<(i32, Duration), String> {
     check_integrity(exe, target, expected)?;
     let mut last_err = None;
-    for _ in 0..RETRIES {
+    for attempt in 0..RETRIES {
+        let start = std::time::Instant::now();
         match Command::new(exe).status() {
             Ok(status) => {
-                return Ok(status.code().unwrap_or_else(|| signal_code(&status)));
+                let elapsed = start.elapsed();
+                let code = status.code().unwrap_or_else(|| signal_code(&status));
+                return Ok((code, elapsed));
             }
             Err(e) if is_transient(&e) => {
+                if attempt == 0 {
+                    crate::warn!(
+                        "Access to `{}` was denied ({e}); possibly an antivirus scan, retrying up to {RETRIES} times",
+                        exe.display()
+                    );
+                }
                 last_err = Some(e);
                 std::thread::sleep(RETRY_DELAY);
             }
             Err(e) => {
-                return Err(format!("無法啟動 `{}`：{e}", exe.display()));
+                return Err(format!("failed to start `{}`: {e}", exe.display()));
             }
         }
     }
     // 重試後仍失敗：再檢查一次檔案是否已被隔離或修改，給出最準確的原因。
     check_integrity(exe, target, expected)?;
     Err(format!(
-        "持續無法啟動 `{}`（{}，已重試 {RETRIES} 次）。{AV_HINT}",
+        "cannot start `{}` ({}) after {RETRIES} attempts; access is still being denied{AV_HINT}",
         exe.display(),
         last_err.map(|e| e.to_string()).unwrap_or_default()
     ))
@@ -275,7 +287,11 @@ mod tests {
         write_record(&exe, &h).unwrap();
         assert_eq!(read_record(&exe), Some((h, "app.exe".to_string())));
         std::fs::write(record_path(&exe), "deadbeef  app.exe\n").unwrap();
-        assert_eq!(read_record(&exe), None, "非 runxc 產生的紀錄不應被接受");
+        assert_eq!(
+            read_record(&exe),
+            None,
+            "records not written by runxc must be rejected"
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -1,13 +1,20 @@
-//! runxc：runX 編譯器命令列工具。
+//! runxc: the runX compiler command-line tool.
+//!
+//! All compiler output (logs and diagnostics) goes to stderr through [`runx::log`];
+//! stdout is reserved for program output, `--emit ir` and `check --message-format json`.
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use runx::codegen::{self, OptLevel};
+use runx::log::{self, Verbosity};
 use runx::project::{self, MANIFEST, Project};
 use runx::target::{ALL_TARGETS, Target};
-use runx::{Diagnostic, VERSION, artifact, linker};
+use runx::{
+    Diagnostic, VERSION, artifact, build, debug, error, exit, info, link, linker, ok, run, vlog,
+    warn,
+};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Emit {
@@ -16,37 +23,65 @@ enum Emit {
     Ir,
 }
 
-/// 命令執行結果：成功（附帶要傳回的結束碼）或錯誤訊息。
-type CmdResult = Result<i32, String>;
+/// Why a command failed.
+enum Failure {
+    /// Print this message as an ERROR log line.
+    Msg(String),
+    /// Already reported (e.g. compiler diagnostics + summary).
+    Reported,
+}
+
+impl From<String> for Failure {
+    fn from(s: String) -> Self {
+        Failure::Msg(s)
+    }
+}
+
+impl From<&str> for Failure {
+    fn from(s: &str) -> Self {
+        Failure::Msg(s.to_string())
+    }
+}
+
+/// Success carries the exit code runxc should return.
+type CmdResult = Result<i32, Failure>;
 
 fn help() -> String {
     format!(
-        "runxc {VERSION} — runX 語言的 AOT 原生編譯器
+        "runxc {VERSION} - the runX ahead-of-time native compiler
 
-用法：
-    runxc <輸入檔.rux> [選項]         編譯單一檔案（不會自動執行）
-    runxc new <名稱>                   建立新專案（main.rux + runx.toml）
-    runxc init                         在目前目錄建立專案（不覆蓋既有檔案）
-    runxc build [--no-run] [選項]      依 runx.toml 建置；auto_run = true 時會執行
-    runxc run [選項]                   建置並執行（不論 auto_run）
-    runxc clean                        刪除 runxc 產生的建置產物
-    runxc check [輸入檔.rux] [--message-format json]
-                                       只檢查錯誤，不產生程式碼
+USAGE:
+    runxc <FILE.rux> [OPTIONS]        Compile a single file (never runs it)
+    runxc new <NAME>                  Create a new project (main.rux + runx.toml)
+    runxc init                        Create a project in the current directory
+                                      (existing files are never overwritten)
+    runxc build [--no-run] [OPTIONS]  Build the project in runx.toml; runs it if auto_run = true
+    runxc run [OPTIONS]               Build and run the project (regardless of auto_run)
+    runxc clean                       Remove build artifacts created by runxc
+    runxc check [FILE.rux] [--message-format json]
+                                      Report errors without generating code
 
-選項：
-    -o, --output <路徑>    輸出檔案路徑（單檔模式；預設：與輸入檔同名）
-        --target <目標>    編譯目標（預設：目前平台；專案模式會覆蓋 build.target）
-        --emit <種類>      輸出種類：exe（預設）、obj（目的檔）、ir（runX IR）（單檔模式）
-        --linker <程式>    指定連結器（link.exe、lld-link、ld.lld、rust-lld、cc …）
-    -O <等級>              最佳化等級 0、1、2（Cranelift none / speed / speed_and_size）
-        --no-run           build：只編譯，不執行（覆蓋 auto_run）
-    -h, --help             顯示此說明
-    -V, --version          顯示版本
+OPTIONS:
+    -o, --output <PATH>     Output path (single-file mode; default: next to the input)
+        --target <TARGET>   Compilation target (default: host; overrides build.target)
+        --emit <KIND>       exe (default), obj (object file) or ir (runX IR) (single-file mode)
+        --linker <PROGRAM>  Linker to use (link.exe, lld-link, ld.lld, rust-lld, cc, ...)
+    -O <LEVEL>              Optimization level 0, 1 or 2 (Cranelift none / speed / speed_and_size)
+        --no-run            build: compile only, even if auto_run = true
 
-支援的目標：
+LOGGING:
+        --verbose           Show every compilation stage
+        --quiet             Hide compiler logs (errors and program output are kept)
+        --debug             Show detailed compiler debug information
+        --no-color          Disable ANSI colors (also honors NO_COLOR)
+
+    -h, --help              Print help
+    -V, --version           Print version
+
+TARGETS:
     {}
 
-範例：
+EXAMPLES:
     runxc main.rux -o main.exe
     runxc new HelloWorld
     runxc build --no-run
@@ -56,7 +91,7 @@ fn help() -> String {
     )
 }
 
-/// 共用選項。
+/// Parsed command-line options.
 #[derive(Default)]
 struct Opts {
     positional: Vec<String>,
@@ -69,6 +104,13 @@ struct Opts {
     json: bool,
 }
 
+fn parse_level(s: &str) -> Result<u8, String> {
+    s.parse::<u8>()
+        .ok()
+        .filter(|n| *n <= 2)
+        .ok_or_else(|| format!("invalid optimization level `{s}` (expected 0, 1 or 2)"))
+}
+
 fn parse_opts(args: &[String]) -> Result<Opts, String> {
     let mut o = Opts::default();
     let mut it = args.iter();
@@ -76,7 +118,7 @@ fn parse_opts(args: &[String]) -> Result<Opts, String> {
         let mut value = |name: &str| {
             it.next()
                 .cloned()
-                .ok_or_else(|| format!("選項 `{name}` 需要一個值"))
+                .ok_or_else(|| format!("option `{name}` requires a value"))
         };
         match arg.as_str() {
             "-o" | "--output" => o.output = Some(PathBuf::from(value(arg)?)),
@@ -86,36 +128,30 @@ fn parse_opts(args: &[String]) -> Result<Opts, String> {
                     "exe" => Emit::Exe,
                     "obj" => Emit::Obj,
                     "ir" => Emit::Ir,
-                    other => return Err(format!("未知的輸出種類 `{other}`（可用：exe、obj、ir）")),
+                    other => {
+                        return Err(format!(
+                            "unknown output kind `{other}` (expected exe, obj or ir)"
+                        ));
+                    }
                 })
             }
             "--linker" => o.linker = Some(value(arg)?),
-            "-O" | "--opt-level" => {
-                let v = value(arg)?;
-                o.opt = Some(
-                    v.parse::<u8>()
-                        .ok()
-                        .filter(|n| *n <= 2)
-                        .ok_or_else(|| format!("最佳化等級 `{v}` 無效（可用：0、1、2）"))?,
-                );
-            }
-            s if s.starts_with("-O") && s.len() == 3 => {
-                o.opt = Some(
-                    s[2..]
-                        .parse::<u8>()
-                        .ok()
-                        .filter(|n| *n <= 2)
-                        .ok_or_else(|| format!("最佳化等級 `{s}` 無效（可用：-O0、-O1、-O2）"))?,
-                );
-            }
+            "-O" | "--opt-level" => o.opt = Some(parse_level(&value(arg)?)?),
+            s if s.starts_with("-O") && s.len() == 3 => o.opt = Some(parse_level(&s[2..])?),
             "--no-run" => o.no_run = true,
             "--message-format" => match value(arg)?.as_str() {
                 "json" => o.json = true,
                 "human" => o.json = false,
-                other => return Err(format!("未知的訊息格式 `{other}`（可用：human、json）")),
+                other => {
+                    return Err(format!(
+                        "unknown message format `{other}` (expected human or json)"
+                    ));
+                }
             },
+            // Logging flags are handled before parsing.
+            "--verbose" | "--quiet" | "--debug" | "--no-color" => {}
             s if s.starts_with('-') && s.len() > 1 => {
-                return Err(format!("未知的選項 `{s}`（使用 --help 查看說明）"));
+                return Err(format!("unknown option `{s}` (see `runxc --help`)"));
             }
             s => o.positional.push(s.to_string()),
         }
@@ -123,28 +159,123 @@ fn parse_opts(args: &[String]) -> Result<Opts, String> {
     Ok(o)
 }
 
+/// Read the logging flags before anything else is printed.
+fn init_logging(args: &[String]) -> Result<(), String> {
+    let has = |f: &str| args.iter().any(|a| a == f);
+    let (quiet, verbose, dbg) = (has("--quiet"), has("--verbose"), has("--debug"));
+    log::init(
+        if dbg {
+            Verbosity::Debug
+        } else if verbose {
+            Verbosity::Verbose
+        } else if quiet {
+            Verbosity::Quiet
+        } else {
+            Verbosity::Normal
+        },
+        has("--no-color"),
+    );
+    if quiet && (verbose || dbg) {
+        return Err("`--quiet` cannot be combined with `--verbose` or `--debug`".into());
+    }
+    Ok(())
+}
+
 fn print_diagnostics(diags: &[Diagnostic], file: &str, source: &str) {
     for d in diags {
-        eprintln!("{}", d.render(file, source));
+        log::raw(&format!(
+            "{}\n",
+            d.render_styled(file, source, log::color_enabled())
+        ));
     }
 }
 
-/// 編譯原始碼為目的檔位元組；印出警告與錯誤。
-fn compile_file(src: &Path, target: Target, opt: OptLevel) -> Result<Vec<u8>, String> {
-    let source =
-        std::fs::read_to_string(src).map_err(|e| format!("無法讀取 `{}`：{e}", src.display()))?;
+fn plural(n: usize, word: &str) -> String {
+    if n == 1 {
+        format!("1 {word}")
+    } else {
+        format!("{n} {word}s")
+    }
+}
+
+fn target_label(t: Target) -> String {
+    format!("{t} ({}, {})", t.arch_name(), t.os_name())
+}
+
+fn opt_label(opt: OptLevel, level: u8) -> String {
+    format!("opt-level {level} ({})", opt.cranelift_name())
+}
+
+/// Front end + code generation, with per-stage logs. Returns the object file bytes.
+fn compile_file(
+    src: &Path,
+    target: Target,
+    level: u8,
+) -> Result<(Vec<u8>, runx::ir::IrModule, Duration), Failure> {
+    let opt = OptLevel::from_level(level).expect("validated optimization level");
+    let source = std::fs::read_to_string(src)
+        .map_err(|e| format!("cannot read `{}`: {e}", src.display()))?;
     let file = src.display().to_string();
-    match runx::compile(&source) {
-        Ok(c) => {
-            print_diagnostics(&c.warnings, &file, &source);
-            codegen::compile_object(&c.ir, target, opt)
-        }
+    let started = Instant::now();
+    let (result, times) = runx::compile_timed(&source);
+    let ms = |d: Option<Duration>| d.map(log::duration).unwrap_or_else(|| "-".into());
+    vlog!(
+        Build,
+        "Lexed {} in {}",
+        plural(times.tokens, "token"),
+        ms(times.lex)
+    );
+    if times.parse.is_some() {
+        vlog!(Build, "Parsed in {}", ms(times.parse));
+    }
+    if times.check.is_some() {
+        vlog!(Build, "Type-checked in {}", ms(times.check));
+    }
+    let compiled = match result {
+        Ok(c) => c,
         Err(diags) => {
             print_diagnostics(&diags, &file, &source);
-            let n = diags.iter().filter(|d| d.is_error()).count();
-            Err(format!("編譯失敗：共 {n} 個錯誤"))
+            let errors = diags.iter().filter(|d| d.is_error()).count();
+            error!(
+                "Could not compile `{file}` due to {}",
+                plural(errors, "previous error")
+            );
+            return Err(Failure::Reported);
+        }
+    };
+    let ir = compiled.ir;
+    let insts = ir.all_insts().count();
+    vlog!(
+        Build,
+        "Lowered to runX IR in {}: {}, {}, {}",
+        ms(times.lower),
+        plural(ir.functions.len(), "function"),
+        plural(insts, "instruction"),
+        plural(ir.strings.len(), "string constant")
+    );
+    debug!("Runtime pieces: {}", codegen::describe_runtime(&ir));
+    if log::verbosity() >= Verbosity::Debug {
+        for line in ir.to_string().lines() {
+            debug!("ir | {line}");
         }
     }
+    if !compiled.warnings.is_empty() {
+        print_diagnostics(&compiled.warnings, &file, &source);
+        warn!(
+            "`{file}` generated {}",
+            plural(compiled.warnings.len(), "warning")
+        );
+    }
+    let cg_start = Instant::now();
+    let object = codegen::compile_object(&ir, target, opt)?;
+    vlog!(
+        Build,
+        "Generated {} object code for {} in {}",
+        log::size(object.len() as u64),
+        target.arch_name(),
+        log::duration(cg_start.elapsed())
+    );
+    Ok((object, ir, started.elapsed()))
 }
 
 fn temp_object(target: Target) -> PathBuf {
@@ -159,67 +290,121 @@ fn temp_object(target: Target) -> PathBuf {
     ))
 }
 
-/// 連結並驗證執行檔；回傳產物的 SHA-256。
+/// Link and verify an executable; returns its SHA-256 and the link time.
 fn link_and_verify(
     object: Vec<u8>,
     exe: &Path,
     target: Target,
     linker: Option<&str>,
-) -> Result<String, String> {
+) -> Result<(String, Duration), Failure> {
     let obj_path = temp_object(target);
-    std::fs::write(&obj_path, object).map_err(|e| format!("無法寫入暫存目的檔：{e}"))?;
+    std::fs::write(&obj_path, object)
+        .map_err(|e| format!("cannot write temporary object file: {e}"))?;
+    debug!("Temporary object file: {}", obj_path.display());
+    let start = Instant::now();
     let result = linker::link(&obj_path, exe, target, linker);
+    let link_time = start.elapsed();
     let _ = std::fs::remove_file(&obj_path);
-    result?;
+    let info = result?;
+    debug!("Linker command: {}", info.command);
+    link!(
+        "Linked with {} in {}",
+        info.linker,
+        log::duration(link_time)
+    );
     artifact::check_integrity(exe, target, None)?;
-    let bytes = std::fs::read(exe).map_err(|e| format!("無法讀取 `{}`：{e}", exe.display()))?;
-    Ok(artifact::sha256_hex(&bytes))
+    vlog!(
+        Info,
+        "Verified {} executable structure for {}",
+        match target.os {
+            runx::target::Os::Windows => "PE",
+            runx::target::Os::Linux => "ELF",
+            runx::target::Os::MacOs => "Mach-O",
+        },
+        target.arch_name()
+    );
+    let bytes = std::fs::read(exe).map_err(|e| format!("cannot read `{}`: {e}", exe.display()))?;
+    Ok((artifact::sha256_hex(&bytes), link_time))
 }
 
-// ───────────── 單檔模式（v0.0.1 相容） ─────────────
+/// Display a path relative to the current directory when it is inside it.
+fn shown(p: &Path) -> String {
+    std::env::current_dir()
+        .ok()
+        .and_then(|cwd| p.strip_prefix(&cwd).ok().map(|r| r.display().to_string()))
+        .filter(|r| !r.is_empty())
+        .unwrap_or_else(|| p.display().to_string())
+}
+
+fn file_size(p: &Path) -> String {
+    log::size(std::fs::metadata(p).map(|m| m.len()).unwrap_or(0))
+}
+
+// ───────────── single-file mode (v0.0.1 compatible) ─────────────
 
 fn cmd_single(o: Opts) -> CmdResult {
     if o.no_run {
-        return Err("`--no-run` 只能用於 `runxc build`".into());
+        return Err("`--no-run` can only be used with `runxc build`".into());
     }
     let [input] = o.positional.as_slice() else {
         return Err(if o.positional.is_empty() {
-            "缺少輸入檔（使用 --help 查看說明）".into()
+            "no input file (see `runxc --help`)".into()
         } else {
-            "只能指定一個輸入檔".into()
+            "only one input file can be given".into()
         });
     };
     let input = PathBuf::from(input);
     if input.extension().and_then(|e| e.to_str()) != Some("rux") {
-        return Err(format!("輸入檔 `{}` 的副檔名必須是 .rux", input.display()));
+        return Err(format!(
+            "input file `{}` must have the `.rux` extension",
+            input.display()
+        )
+        .into());
     }
     let target = match o.target {
         Some(t) => t,
-        None => Target::host().ok_or("無法判斷目前平台，請以 --target 指定")?,
+        None => Target::host().ok_or("cannot detect the host platform; pass `--target`")?,
     };
-    let opt = OptLevel::from_level(o.opt.unwrap_or(1)).unwrap();
+    let level = o.opt.unwrap_or(1);
+    let opt = OptLevel::from_level(level).unwrap();
     let emit = o.emit.unwrap_or(Emit::Exe);
 
     if emit == Emit::Ir {
         let source = std::fs::read_to_string(&input)
-            .map_err(|e| format!("無法讀取 `{}`：{e}", input.display()))?;
-        let c = runx::compile(&source).map_err(|d| {
-            print_diagnostics(&d, &input.display().to_string(), &source);
-            format!(
-                "編譯失敗：共 {} 個錯誤",
-                d.iter().filter(|d| d.is_error()).count()
-            )
-        })?;
-        print_diagnostics(&c.warnings, &input.display().to_string(), &source);
+            .map_err(|e| format!("cannot read `{}`: {e}", input.display()))?;
+        let file = input.display().to_string();
+        let c = match runx::compile(&source) {
+            Ok(c) => c,
+            Err(d) => {
+                print_diagnostics(&d, &file, &source);
+                let n = d.iter().filter(|d| d.is_error()).count();
+                error!(
+                    "Could not compile `{file}` due to {}",
+                    plural(n, "previous error")
+                );
+                return Err(Failure::Reported);
+            }
+        };
+        print_diagnostics(&c.warnings, &file, &source);
         match &o.output {
-            Some(p) => std::fs::write(p, c.ir.to_string())
-                .map_err(|e| format!("無法寫入 `{}`：{e}", p.display()))?,
+            Some(p) => {
+                std::fs::write(p, c.ir.to_string())
+                    .map_err(|e| format!("cannot write `{}`: {e}", p.display()))?;
+                ok!("Wrote runX IR to {}", p.display());
+            }
             None => print!("{}", c.ir),
         }
         return Ok(0);
     }
 
-    let object = compile_file(&input, target, opt)?;
+    let started = Instant::now();
+    build!(
+        "Compiling {} for {}, {}",
+        shown(&input),
+        target_label(target),
+        opt_label(opt, level)
+    );
+    let (object, _, compile_time) = compile_file(&input, target, level)?;
     let stem = input
         .file_stem()
         .unwrap_or_default()
@@ -229,55 +414,74 @@ fn cmd_single(o: Opts) -> CmdResult {
         let out = o
             .output
             .unwrap_or_else(|| input.with_file_name(format!("{stem}{}", target.obj_suffix())));
-        std::fs::write(&out, object).map_err(|e| format!("無法寫入 `{}`：{e}", out.display()))?;
+        let size = object.len() as u64;
+        std::fs::write(&out, object)
+            .map_err(|e| format!("cannot write `{}`: {e}", out.display()))?;
+        ok!(
+            "Wrote object file {} ({}) in {}",
+            shown(&out),
+            log::size(size),
+            log::duration(started.elapsed())
+        );
         return Ok(0);
     }
     let exe = o
         .output
         .unwrap_or_else(|| input.with_file_name(format!("{stem}{}", target.exe_suffix())));
-    link_and_verify(object, &exe, target, o.linker.as_deref())?;
+    let (hash, link_time) = link_and_verify(object, &exe, target, o.linker.as_deref())?;
+    ok!(
+        "Built {}: {}, {} total (compile {}, link {})",
+        shown(&exe),
+        file_size(&exe),
+        log::duration(started.elapsed()),
+        log::duration(compile_time),
+        log::duration(link_time)
+    );
+    vlog!(Info, "SHA-256 {hash}");
     Ok(0)
 }
 
-// ───────────── 專案模式 ─────────────
+// ───────────── project mode ─────────────
 
 fn current_dir() -> Result<PathBuf, String> {
-    std::env::current_dir().map_err(|e| format!("無法取得目前目錄：{e}"))
+    std::env::current_dir().map_err(|e| format!("cannot determine the current directory: {e}"))
 }
 
 fn load_project() -> Result<Project, String> {
     let cwd = current_dir()?;
     let manifest = project::find_manifest(&cwd).ok_or_else(|| {
         format!(
-            "在 `{}` 及其上層目錄找不到 {MANIFEST}（可用 `runxc init` 建立）",
+            "could not find `{MANIFEST}` in `{}` or any parent directory\n  = help: run `runxc init` to create one",
             cwd.display()
         )
     })?;
+    debug!("Using manifest {}", manifest.display());
     project::load(&manifest)
 }
 
 fn cmd_new(o: Opts) -> CmdResult {
     let [name] = o.positional.as_slice() else {
-        return Err("用法：runxc new <專案名稱>".into());
+        return Err("usage: runxc new <NAME>".into());
     };
     project::validate_new_name(name)?;
     let dir = current_dir()?.join(name);
     if dir.exists() {
-        return Err(format!("`{}` 已經存在，未做任何變更", dir.display()));
+        return Err(format!("`{}` already exists; nothing was changed", dir.display()).into());
     }
-    std::fs::create_dir(&dir).map_err(|e| format!("無法建立 `{}`：{e}", dir.display()))?;
+    std::fs::create_dir(&dir).map_err(|e| format!("cannot create `{}`: {e}", dir.display()))?;
     std::fs::write(dir.join("main.rux"), project::template_source(name))
         .and_then(|_| std::fs::write(dir.join(MANIFEST), project::template_manifest(name)))
-        .map_err(|e| format!("無法寫入專案檔案：{e}"))?;
-    println!(
-        "已建立專案 `{name}`：\n  {name}/main.rux\n  {name}/{MANIFEST}\n\n下一步：\n  cd {name}\n  runxc run"
-    );
+        .map_err(|e| format!("cannot write project files: {e}"))?;
+    ok!("Created project `{name}` in {}", dir.display());
+    info!("  {name}/main.rux");
+    info!("  {name}/{MANIFEST}");
+    info!("Next: cd {name} && runxc run");
     Ok(0)
 }
 
 fn cmd_init(o: Opts) -> CmdResult {
     if !o.positional.is_empty() {
-        return Err("用法：runxc init（在目前目錄建立專案）".into());
+        return Err("usage: runxc init (creates a project in the current directory)".into());
     }
     let dir = current_dir()?;
     let name = dir
@@ -288,38 +492,45 @@ fn cmd_init(o: Opts) -> CmdResult {
     let (src, manifest) = (dir.join("main.rux"), dir.join(MANIFEST));
     let mut created = Vec::new();
     if manifest.exists() {
-        println!("已存在 {MANIFEST}，保留不變");
+        info!("Kept existing {MANIFEST}");
     } else {
         std::fs::write(&manifest, project::template_manifest(&name))
-            .map_err(|e| format!("無法寫入 {MANIFEST}：{e}"))?;
+            .map_err(|e| format!("cannot write {MANIFEST}: {e}"))?;
         created.push(MANIFEST);
     }
     if src.exists() {
-        println!("已存在 main.rux，保留不變");
+        info!("Kept existing main.rux");
     } else if !manifest_entry_exists(&manifest) {
         std::fs::write(&src, project::template_source(&name))
-            .map_err(|e| format!("無法寫入 main.rux：{e}"))?;
+            .map_err(|e| format!("cannot write main.rux: {e}"))?;
         created.push("main.rux");
     }
     if created.is_empty() {
-        println!("沒有建立任何檔案");
+        info!("Nothing to do: the project files already exist");
     } else {
-        println!("已在 `{}` 建立：{}", dir.display(), created.join("、"));
+        ok!(
+            "Initialized project in {}: {}",
+            dir.display(),
+            created.join(", ")
+        );
     }
     Ok(0)
 }
 
-/// 既有的 runx.toml 指定了另一個存在的入口檔時，不再建立 main.rux。
+/// Do not create main.rux when an existing runx.toml points at another existing entry file.
 fn manifest_entry_exists(manifest: &Path) -> bool {
     project::load(manifest).is_ok_and(|p| p.entry.exists())
 }
 
 fn cmd_build(o: Opts, force_run: bool) -> CmdResult {
     if o.emit.is_some() || o.output.is_some() || !o.positional.is_empty() {
-        return Err("專案模式不接受輸入檔、-o 或 --emit；請在 runx.toml 中設定".into());
+        return Err(
+            "project mode does not accept an input file, `-o` or `--emit`; configure them in runx.toml"
+                .into(),
+        );
     }
     if force_run && o.no_run {
-        return Err("`runxc run` 不能與 --no-run 一起使用".into());
+        return Err("`runxc run` cannot be combined with `--no-run`".into());
     }
     let mut p = load_project()?;
     if let Some(t) = o.target {
@@ -330,75 +541,108 @@ fn cmd_build(o: Opts, force_run: bool) -> CmdResult {
     }
 
     let started = Instant::now();
-    eprintln!(
-        "   建置 {} v{}（{}，-O{}）",
-        p.name, p.version, p.target, p.opt_level
+    build!(
+        "Compiling {} v{} ({}) for {}, {}",
+        p.name,
+        p.version,
+        shown(&p.entry),
+        target_label(p.target),
+        opt_label(p.opt(), p.opt_level)
     );
-    // 編譯失敗時直接回傳錯誤：絕不執行舊的產物。
-    let object = compile_file(&p.entry, p.target, p.opt())?;
+    // On a compile error we stop here: an old executable is never run.
+    let (object, _, compile_time) = compile_file(&p.entry, p.target, p.opt_level)?;
     if let Some(dir) = p.output.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| format!("無法建立 `{}`：{e}", dir.display()))?;
+        std::fs::create_dir_all(dir)
+            .map_err(|e| format!("cannot create `{}`: {e}", dir.display()))?;
     }
-    let hash = link_and_verify(object, &p.output, p.target, o.linker.as_deref())?;
-    artifact::write_record(&p.output, &hash).map_err(|e| format!("無法寫入 SHA-256 紀錄：{e}"))?;
-    let size = std::fs::metadata(&p.output).map(|m| m.len()).unwrap_or(0);
-    eprintln!(
-        "   完成 {}（{size} bytes，{:.0} ms）\n   SHA-256 {hash}",
-        p.output.display(),
-        started.elapsed().as_secs_f64() * 1000.0
+    let (hash, link_time) = link_and_verify(object, &p.output, p.target, o.linker.as_deref())?;
+    artifact::write_record(&p.output, &hash)
+        .map_err(|e| format!("cannot write the SHA-256 record: {e}"))?;
+    ok!(
+        "Built {}: {}, {} total (compile {}, link {})",
+        shown(&p.output),
+        file_size(&p.output),
+        log::duration(started.elapsed()),
+        log::duration(compile_time),
+        log::duration(link_time)
+    );
+    vlog!(
+        Info,
+        "SHA-256 {hash} (recorded in {})",
+        artifact::record_path(&p.output).display()
     );
 
-    let run = if force_run {
+    let run_it = if force_run {
         true
     } else {
         p.auto_run && !o.no_run
     };
-    if !run {
+    if !run_it {
+        if p.auto_run && o.no_run {
+            vlog!(Info, "Not running: `--no-run` overrides auto_run = true");
+        }
         return Ok(0);
     }
     if Target::host() != Some(p.target) {
         let msg = format!(
-            "產物的目標是 {}，無法在目前平台（{}）執行，因此不會啟動",
-            p.target,
+            "not running {}: it was built for {}, but this machine is {}",
+            shown(&p.output),
+            target_label(p.target),
             Target::host()
-                .map(|t| t.to_string())
-                .unwrap_or_else(|| "未知".into())
+                .map(target_label)
+                .unwrap_or_else(|| "unknown".into())
         );
         if force_run {
-            return Err(msg);
+            return Err(msg.into());
         }
-        eprintln!("   注意：{msg}");
+        warn!("{}", capitalize(&msg));
         return Ok(0);
     }
-    eprintln!("   執行 {}", p.output.display());
-    artifact::run(&p.output, p.target, Some(&hash))
+    run!("Running {}", shown(&p.output));
+    let (code, elapsed) = artifact::run(&p.output, p.target, Some(&hash))?;
+    exit!(
+        code,
+        "Process exited with code {code} in {}",
+        log::duration(elapsed)
+    );
+    Ok(code)
+}
+
+fn capitalize(s: &str) -> String {
+    let mut c = s.chars();
+    match c.next() {
+        Some(f) => f.to_uppercase().chain(c).collect(),
+        None => String::new(),
+    }
 }
 
 fn cmd_clean(o: Opts) -> CmdResult {
     if !o.positional.is_empty() {
-        return Err("用法：runxc clean".into());
+        return Err("usage: runxc clean".into());
     }
     let p = load_project()?;
     let exe = &p.output;
     let record = artifact::record_path(exe);
-    let root = std::fs::canonicalize(&p.root).map_err(|e| format!("無法解析專案目錄：{e}"))?;
+    let root = std::fs::canonicalize(&p.root)
+        .map_err(|e| format!("cannot resolve the project directory: {e}"))?;
     let inside = |path: &Path| {
         path.parent()
             .and_then(|d| std::fs::canonicalize(d).ok())
             .is_some_and(|d| d.starts_with(&root))
     };
     let Some((hash, name)) = artifact::read_record(exe) else {
-        println!(
-            "沒有可清除的產物（找不到 runxc 的建置紀錄 `{}`）",
+        info!(
+            "Nothing to clean (no runxc build record at {})",
             record.display()
         );
         return Ok(0);
     };
     if !inside(exe) {
         return Err(format!(
-            "`{}` 不在專案目錄內，為安全起見不予刪除",
+            "refusing to delete `{}`: it is outside the project directory",
             exe.display()
-        ));
+        )
+        .into());
     }
     if exe
         .file_name()
@@ -406,32 +650,36 @@ fn cmd_clean(o: Opts) -> CmdResult {
         .unwrap_or(true)
     {
         return Err(format!(
-            "建置紀錄與 build.output 不一致，未刪除任何檔案（紀錄：{name}）"
-        ));
+            "the build record does not match build.output (record: {name}); nothing was deleted"
+        )
+        .into());
     }
     let mut removed = Vec::new();
     if exe.exists() {
-        let bytes = std::fs::read(exe).map_err(|e| format!("無法讀取 `{}`：{e}", exe.display()))?;
+        let bytes =
+            std::fs::read(exe).map_err(|e| format!("cannot read `{}`: {e}", exe.display()))?;
         if artifact::sha256_hex(&bytes) != hash {
             return Err(format!(
-                "`{}` 與建置紀錄的 SHA-256 不符（可能已被修改或替換），為安全起見不予刪除",
+                "refusing to delete `{}`: its SHA-256 does not match the build record (it may have been modified or replaced)",
                 exe.display()
-            ));
+            )
+            .into());
         }
-        std::fs::remove_file(exe).map_err(|e| format!("無法刪除 `{}`：{e}", exe.display()))?;
+        std::fs::remove_file(exe).map_err(|e| format!("cannot delete `{}`: {e}", exe.display()))?;
         removed.push(exe.display().to_string());
     }
-    std::fs::remove_file(&record).map_err(|e| format!("無法刪除 `{}`：{e}", record.display()))?;
+    std::fs::remove_file(&record)
+        .map_err(|e| format!("cannot delete `{}`: {e}", record.display()))?;
     removed.push(record.display().to_string());
-    // 輸出目錄若已清空且位於專案內（且不是專案根目錄），一併移除。
+    // Remove the output directory too if it is now empty, inside the project and not the root.
     if let Some(dir) = exe.parent() {
         let is_root = std::fs::canonicalize(dir).is_ok_and(|d| d == root);
         if !is_root && inside(dir) && std::fs::remove_dir(dir).is_ok() {
             removed.push(dir.display().to_string());
         }
     }
-    for r in removed {
-        println!("已刪除 {r}");
+    for r in &removed {
+        ok!("Removed {r}");
     }
     Ok(0)
 }
@@ -443,26 +691,23 @@ fn json_escape(s: &str) -> String {
 fn cmd_check(o: Opts) -> CmdResult {
     let src = match o.positional.as_slice() {
         [f] => PathBuf::from(f),
-        [] => {
-            let p = load_project();
-            match p {
-                Ok(p) => p.entry,
-                Err(e) if o.json => {
-                    // 讓編輯器也能顯示 runx.toml 的錯誤
-                    println!(
-                        "{{\"diagnostics\":[{{\"file\":{},\"severity\":\"error\",\"code\":\"E0300\",\"message\":{},\"line\":1,\"column\":1,\"length\":1}}]}}",
-                        json_escape(MANIFEST),
-                        json_escape(&e)
-                    );
-                    return Ok(1);
-                }
-                Err(e) => return Err(e),
+        [] => match load_project() {
+            Ok(p) => p.entry,
+            Err(e) if o.json => {
+                // Lets editors show runx.toml errors too.
+                println!(
+                    "{{\"diagnostics\":[{{\"file\":{},\"severity\":\"error\",\"code\":\"E0300\",\"message\":{},\"line\":1,\"column\":1,\"length\":1}}]}}",
+                    json_escape(MANIFEST),
+                    json_escape(&e)
+                );
+                return Ok(1);
             }
-        }
-        _ => return Err("用法：runxc check [輸入檔.rux]".into()),
+            Err(e) => return Err(e.into()),
+        },
+        _ => return Err("usage: runxc check [FILE.rux]".into()),
     };
-    let source =
-        std::fs::read_to_string(&src).map_err(|e| format!("無法讀取 `{}`：{e}", src.display()))?;
+    let source = std::fs::read_to_string(&src)
+        .map_err(|e| format!("cannot read `{}`: {e}", src.display()))?;
     let file = src.display().to_string();
     let (diags, ok) = match runx::compile(&source) {
         Ok(c) => (c.warnings, true),
@@ -473,11 +718,15 @@ fn cmd_check(o: Opts) -> CmdResult {
             .iter()
             .map(|d| {
                 format!(
-                    "{{\"file\":{},\"severity\":\"{}\",\"code\":\"{}\",\"message\":{},\"line\":{},\"column\":{},\"length\":{}}}",
+                    "{{\"file\":{},\"severity\":\"{}\",\"code\":\"{}\",\"message\":{},\"help\":{},\"line\":{},\"column\":{},\"length\":{}}}",
                     json_escape(&file),
                     d.level(),
                     d.code,
                     json_escape(&d.message),
+                    d.help
+                        .as_deref()
+                        .map(json_escape)
+                        .unwrap_or_else(|| "null".into()),
                     d.span.line,
                     d.span.col,
                     d.span.len
@@ -485,21 +734,26 @@ fn cmd_check(o: Opts) -> CmdResult {
             })
             .collect();
         println!("{{\"diagnostics\":[{}]}}", items.join(","));
-    } else {
-        print_diagnostics(&diags, &file, &source);
-        if ok {
-            eprintln!("檢查完成：沒有錯誤");
-        }
+        return Ok(if ok { 0 } else { 1 });
     }
+    print_diagnostics(&diags, &file, &source);
     if ok {
+        ok!(
+            "No errors in `{file}`{}",
+            if diags.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", plural(diags.len(), "warning"))
+            }
+        );
         Ok(0)
     } else {
         let n = diags.iter().filter(|d| d.is_error()).count();
-        if o.json {
-            Ok(1)
-        } else {
-            Err(format!("檢查失敗：共 {n} 個錯誤"))
-        }
+        error!(
+            "Could not compile `{file}` due to {}",
+            plural(n, "previous error")
+        );
+        Err(Failure::Reported)
     }
 }
 
@@ -513,6 +767,10 @@ fn main() -> ExitCode {
         println!("runxc {VERSION} (runX v{VERSION}, backend: Cranelift)");
         return ExitCode::SUCCESS;
     }
+    if let Err(e) = init_logging(&args) {
+        error!("{e}");
+        return ExitCode::from(2);
+    }
     let (cmd, rest) = match args.first().map(String::as_str) {
         Some(c @ ("new" | "init" | "build" | "run" | "clean" | "check")) => (c, &args[1..]),
         _ => ("", &args[..]),
@@ -520,10 +778,16 @@ fn main() -> ExitCode {
     let opts = match parse_opts(rest) {
         Ok(o) => o,
         Err(e) => {
-            eprintln!("runxc: 錯誤：{e}");
+            error!("{e}");
             return ExitCode::from(2);
         }
     };
+    debug!(
+        "runxc {VERSION} on {}",
+        Target::host()
+            .map(target_label)
+            .unwrap_or_else(|| "an unknown host".into())
+    );
     let result = match cmd {
         "new" => cmd_new(opts),
         "init" => cmd_init(opts),
@@ -532,17 +796,18 @@ fn main() -> ExitCode {
         "clean" => cmd_clean(opts),
         "check" => cmd_check(opts),
         _ if opts.positional.is_empty() => {
-            eprintln!("runxc: 錯誤：缺少輸入檔（使用 --help 查看說明）");
+            error!("no input file (see `runxc --help`)");
             return ExitCode::from(2);
         }
         _ => cmd_single(opts),
     };
     match result {
-        // 傳遞被執行程式的完整結束碼（Windows 上可能超過 255）。
+        // Pass through the full exit code of a program that was run (may exceed 255 on Windows).
         Ok(code) => std::process::exit(code),
-        Err(e) => {
-            eprintln!("runxc: 錯誤：{e}");
+        Err(Failure::Msg(e)) => {
+            error!("{e}");
             ExitCode::FAILURE
         }
+        Err(Failure::Reported) => ExitCode::FAILURE,
     }
 }

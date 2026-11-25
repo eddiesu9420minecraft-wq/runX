@@ -242,7 +242,8 @@ fn error_wrong_return_type() {
 fn error_undefined_function() {
     let err = compile_error("err_undef_fn", "--main\n    nothing(1)\n--end\n");
     assert!(
-        err.contains("error[E0221]: 未定義的函數 `nothing`") && err.contains("bad.rux:2:5"),
+        err.contains("error[E0221]: cannot find function `nothing` in this program")
+            && err.contains("bad.rux:2:5"),
         "{err}"
     );
 }
@@ -530,7 +531,7 @@ fn acceptance_links_for_windows_and_linux_on_both_arches() {
         let out_name = format!("main-{target}.bin");
         let out = runxc_in(&dir, &["main.rux", "--target", target, "-o", &out_name]);
         let err = text(&out.stderr);
-        if !out.status.success() && err.contains("找不到") {
+        if !out.status.success() && err.contains("no linker found") {
             eprintln!("略過 {target}：{err}");
             continue;
         }
@@ -680,13 +681,13 @@ fn cross_target_build_is_not_run() {
     };
     let out = runxc_in(&dir, &["build", "--target", other]);
     let err = text(&out.stderr);
-    if err.contains("找不到") {
+    if err.contains("no linker found") {
         eprintln!("略過：{err}");
         return;
     }
     assert!(out.status.success(), "{err}");
     assert_eq!(text(&out.stdout), "");
-    assert!(err.contains("無法在目前平台"), "{err}");
+    assert!(err.contains("Not running"), "{err}");
     let out = runxc_in(&dir, &["run", "--target", other]);
     assert_eq!(out.status.code(), Some(1));
 }

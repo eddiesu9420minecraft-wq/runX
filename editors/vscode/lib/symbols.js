@@ -7,11 +7,11 @@ const IDENT = '[\\p{L}_][\\p{L}\\p{N}_]*';
 const KEYWORDS = new Set(['return', 'using', 'int', 'string', 'void']);
 const LIBRARIES = {
   io: {
-    print: { signature: 'io.print(x)', doc: '輸出 int 或 string，並換行。' },
-    write: { signature: 'io.write(x)', doc: '輸出 int 或 string，不換行。' },
+    print: { signature: 'io.print(x)', doc: 'Prints an int or string followed by a newline.' },
+    write: { signature: 'io.write(x)', doc: 'Prints an int or string without a newline.' },
   },
   string: {
-    len: { signature: 'string.len(string s) -> int', doc: '字串的 UTF-8 位元組長度。' },
+    len: { signature: 'string.len(string s) -> int', doc: 'Length of the string in UTF-8 bytes.' },
   },
   shell: {},
 };
@@ -20,9 +20,9 @@ const GLOBALS = {
     library: 'shell',
     signature: 'shell(string command) -> int',
     doc:
-      '在產生的原生程式執行時，以系統命令處理器（Windows：cmd.exe；Linux / macOS：/bin/sh）執行指令，' +
-      '等待結束並回傳結束碼。`--run shell(…)` 失敗時會以該結束碼結束程式。\n\n' +
-      '⚠️ 指令內容會原封不動交給 Shell，請勿把不受信任的文字放進指令中（Shell 注入風險）。',
+      'Runs the command with the system shell (Windows: cmd.exe; Linux / macOS: /bin/sh) when the compiled program runs, ' +
+      'waits for it and returns its exit code. If `--run shell(…)` fails, the program exits with that code.\n\n' +
+      '⚠️ The command is passed to the shell as-is. Never put untrusted text into it (shell injection).',
   },
 };
 

@@ -120,6 +120,17 @@ impl Checker {
         self.errors.push(Diagnostic::new(code, msg, span));
     }
 
+    fn err_help(
+        &mut self,
+        code: &'static str,
+        msg: impl Into<String>,
+        span: Span,
+        help: impl Into<String>,
+    ) {
+        self.errors
+            .push(Diagnostic::new(code, msg, span).with_help(help));
+    }
+
     fn is_loaded(&self, lib: &str) -> bool {
         self.loaded.iter().any(|l| l == lib)
     }
@@ -129,19 +140,21 @@ impl Checker {
             "int" => Some(Type::Int),
             "string" => {
                 if !self.is_loaded("string") {
-                    self.err(
+                    self.err_help(
                         "E0203",
-                        "使用 `string` 型別需要先載入函式庫：`--init using string`",
+                        "the `string` type requires the `string` library",
                         span,
+                        "add `--init using string` at the top of the file",
                     );
                 }
                 Some(Type::Str)
             }
             other => {
-                self.err(
+                self.err_help(
                     "E0209",
-                    format!("未知的型別 `{other}`（可用：int、string）"),
+                    format!("unknown type `{other}`"),
                     span,
+                    "the available types are `int` and `string`",
                 );
                 None
             }
@@ -179,7 +192,11 @@ impl Checker {
     fn value(&mut self, e: &Expr) -> Option<TExpr> {
         let t = self.expr(e)?;
         if t.ty == Type::Void {
-            self.err("E0210", "這個運算式沒有回傳值，不能當成值使用", e.span);
+            self.err(
+                "E0210",
+                "this expression has no value (it returns `void`)",
+                e.span,
+            );
             return None;
         }
         Some(t)
@@ -197,9 +214,9 @@ impl Checker {
             self.err(
                 "E0205",
                 format!(
-                    "{what} 需要 {} 個參數，但給了 {} 個",
-                    params.len(),
-                    args.len()
+                    "{what} takes {} but {} supplied",
+                    count(params.len(), "argument"),
+                    supplied(args.len())
                 ),
                 span,
             );
@@ -218,7 +235,7 @@ impl Checker {
                 Param::Exact(want) => {
                     self.err(
                         "E0206",
-                        format!("型別不符：預期 {want}，但得到 {}", t.ty),
+                        format!("mismatched types: expected `{want}`, found `{}`", t.ty),
                         arg.span,
                     );
                     ok = false;
@@ -238,7 +255,7 @@ impl Checker {
                 .map(|t| Param::Exact(*t))
                 .collect();
             let ret = self.sigs[id].ret;
-            let what = format!("函數 `{}`", function.name);
+            let what = format!("function `{}`", function.name);
             let targs = self.check_args(&what, &params, args, span)?;
             return Some(TExpr {
                 kind: TExprKind::FnCall {
@@ -250,10 +267,11 @@ impl Checker {
         }
         if let Some((lib, sig)) = stdlib::lookup_global(&function.name) {
             if !self.is_loaded(lib) {
-                self.err(
+                self.err_help(
                     "E0203",
-                    format!("函式庫 `{lib}` 尚未載入，請加上 `--init using {lib}`"),
+                    format!("library `{lib}` is not loaded"),
                     function.span,
+                    format!("add `--init using {lib}` at the top of the file"),
                 );
                 return None;
             }
@@ -269,7 +287,7 @@ impl Checker {
         }
         self.err(
             "E0221",
-            format!("未定義的函數 `{}`", function.name),
+            format!("cannot find function `{}` in this program", function.name),
             function.span,
         );
         None
@@ -291,12 +309,17 @@ impl Checker {
                     ty: self.locals[id].ty,
                 }),
                 None => {
-                    let hint = if self.fn_index.contains_key(name) {
-                        format!("（`{name}` 是函數，呼叫時必須加上括號：`{name}()`）")
+                    let msg = format!("cannot find variable `{name}` in this scope");
+                    if self.fn_index.contains_key(name) {
+                        self.err_help(
+                            "E0207",
+                            msg,
+                            e.span,
+                            format!("`{name}` is a function; call it with parentheses: `{name}()`"),
+                        );
                     } else {
-                        String::new()
-                    };
-                    self.err("E0207", format!("未定義的變數 `{name}`{hint}"), e.span);
+                        self.err("E0207", msg, e.span);
+                    }
                     None
                 }
             },
@@ -305,7 +328,7 @@ impl Checker {
                 if inner_t.ty != Type::Int {
                     self.err(
                         "E0211",
-                        format!("負號 `-` 只能用於 int，但這裡是 {}", inner_t.ty),
+                        format!("cannot apply unary operator `-` to type `{}`", inner_t.ty),
                         e.span,
                     );
                     return None;
@@ -319,21 +342,22 @@ impl Checker {
                 let (l, r) = (self.value(lhs), self.value(rhs));
                 let (l, r) = (l?, r?);
                 if l.ty != Type::Int || r.ty != Type::Int {
-                    let hint = if l.ty == Type::Str && r.ty == Type::Str && *op == BinOp::Add {
-                        "（v0.0.2 尚不支援字串串接）"
-                    } else {
-                        ""
-                    };
-                    self.err(
-                        "E0211",
-                        format!(
-                            "運算子 `{}` 不能用於 {} 與 {}{hint}",
-                            op.symbol(),
-                            l.ty,
-                            r.ty
-                        ),
-                        e.span,
+                    let msg = format!(
+                        "cannot apply operator `{}` to `{}` and `{}`",
+                        op.symbol(),
+                        l.ty,
+                        r.ty
                     );
+                    if l.ty == Type::Str && r.ty == Type::Str && *op == BinOp::Add {
+                        self.err_help(
+                            "E0211",
+                            msg,
+                            e.span,
+                            "string concatenation is not supported in runX v0.0.2",
+                        );
+                    } else {
+                        self.err("E0211", msg, e.span);
+                    }
                     return None;
                 }
                 Some(TExpr {
@@ -353,26 +377,25 @@ impl Checker {
             } => {
                 let lib = library.name.as_str();
                 if !stdlib::LIBRARIES.contains(&lib) {
-                    self.err("E0201", format!("未知的函式庫 `{lib}`"), library.span);
+                    self.err("E0201", format!("unknown library `{lib}`"), library.span);
                     return None;
                 }
                 if !self.is_loaded(lib) {
-                    self.err(
+                    self.err_help(
                         "E0203",
-                        format!("函式庫 `{lib}` 尚未載入，請加上 `--init using {lib}`"),
+                        format!("library `{lib}` is not loaded"),
                         library.span,
+                        format!("add `--init using {lib}` at the top of the file"),
                     );
                     return None;
                 }
                 let Some(sig) = stdlib::lookup(lib, &function.name) else {
-                    let avail = stdlib::functions_of(lib).join("、");
-                    self.err(
+                    let avail = backticked(stdlib::functions_of(lib));
+                    self.err_help(
                         "E0204",
-                        format!(
-                            "函式庫 `{lib}` 沒有函式 `{}`（可用：{avail}）",
-                            function.name
-                        ),
+                        format!("library `{lib}` has no function named `{}`", function.name),
                         function.span,
+                        format!("available functions in `{lib}`: {avail}"),
                     );
                     return None;
                 };
@@ -397,7 +420,7 @@ impl Checker {
                 if self.scope.contains_key(&name.name) {
                     self.err(
                         "E0208",
-                        format!("變數 `{}` 已經宣告過", name.name),
+                        format!("variable `{}` is already declared in this scope", name.name),
                         name.span,
                     );
                     return None;
@@ -410,7 +433,7 @@ impl Checker {
                     self.err(
                         "E0206",
                         format!(
-                            "型別不符：`{}` 宣告為 {declared}，但初始值是 {}",
+                            "mismatched types: `{}` is declared as `{declared}` but initialized with `{}`",
                             name.name, v.ty
                         ),
                         value.span,
@@ -425,7 +448,11 @@ impl Checker {
             Stmt::Assign { name, value } => {
                 let v = self.value(value);
                 let Some(&id) = self.scope.get(&name.name) else {
-                    self.err("E0207", format!("未定義的變數 `{}`", name.name), name.span);
+                    self.err(
+                        "E0207",
+                        format!("cannot find variable `{}` in this scope", name.name),
+                        name.span,
+                    );
                     return None;
                 };
                 let v = v?;
@@ -433,7 +460,7 @@ impl Checker {
                 if v.ty != want {
                     self.err(
                         "E0206",
-                        format!("型別不符：`{}` 是 {want}，不能指定為 {}", name.name, v.ty),
+                        format!("mismatched types: `{}` has type `{want}` but the assigned value is `{}`", name.name, v.ty),
                         value.span,
                     );
                     return None;
@@ -445,7 +472,7 @@ impl Checker {
             }
             Stmt::Return { value, span } => {
                 let Context::Function(id) = self.context else {
-                    self.err("E0220", "`return` 只能用在函數內", *span);
+                    self.err("E0220", "`return` outside of a function", *span);
                     return None;
                 };
                 let want = self.sigs[id].ret;
@@ -455,16 +482,19 @@ impl Checker {
                     None => {
                         self.err(
                             "E0217",
-                            format!("函數 `{fname}` 必須回傳 {want}，`return` 後面缺少回傳值"),
+                            format!("`return` without a value in function `{fname}`, which returns `{want}`"),
                             *span,
                         );
                         None
                     }
                     Some(v) if want == Type::Void => {
-                        self.err(
+                        self.err_help(
                             "E0216",
-                            format!("函數 `{fname}` 沒有宣告回傳型別，不能回傳值（若要回傳請宣告 `-> int` 或 `-> string`）"),
+                            format!(
+                                "function `{fname}` has no return type and cannot return a value"
+                            ),
                             v.span,
+                            format!("declare a return type, e.g. `{fname}(…) -> int`"),
                         );
                         None
                     }
@@ -474,7 +504,7 @@ impl Checker {
                             self.err(
                                 "E0218",
                                 format!(
-                                    "回傳型別不符：函數 `{fname}` 應回傳 {want}，但這裡是 {}",
+                                    "mismatched return type: function `{fname}` returns `{want}`, found `{}`",
                                     t.ty
                                 ),
                                 v.span,
@@ -487,10 +517,11 @@ impl Checker {
             }
             Stmt::Expr(e) => {
                 if !matches!(e.kind, ExprKind::Call { .. } | ExprKind::FnCall { .. }) {
-                    self.err(
+                    self.err_help(
                         "E0212",
-                        "這個運算式沒有任何作用（陳述句必須是宣告、指定、return 或函數呼叫）",
+                        "expression statement has no effect",
                         e.span,
+                        "a statement must be a declaration, an assignment, `return` or a function call",
                     );
                     return None;
                 }
@@ -513,7 +544,7 @@ impl Checker {
                 };
                 self.warnings.push(Diagnostic::warning(
                     "W0002",
-                    "`return` 之後的程式碼永遠不會執行",
+                    "unreachable code after `return`",
                     span,
                 ));
                 break;
@@ -534,11 +565,15 @@ impl Checker {
         if RESERVED.contains(&name.as_str()) || stdlib::LIBRARIES.contains(&name.as_str()) {
             self.err(
                 "E0214",
-                format!("`{name}` 是保留字或標準函式庫名稱，不能當作函數名稱"),
+                format!("`{name}` is a reserved word or standard library name and cannot be used as a function name"),
                 f.name.span,
             );
         } else if self.fn_index.contains_key(name) {
-            self.err("E0213", format!("函數 `{name}` 重複宣告"), f.name.span);
+            self.err(
+                "E0213",
+                format!("function `{name}` is defined multiple times"),
+                f.name.span,
+            );
         }
         let mut params = Vec::new();
         let mut seen: Vec<&str> = Vec::new();
@@ -546,7 +581,7 @@ impl Checker {
             if seen.contains(&p.name.name.as_str()) {
                 self.err(
                     "E0208",
-                    format!("參數 `{}` 重複宣告", p.name.name),
+                    format!("parameter `{}` is declared more than once", p.name.name),
                     p.name.span,
                 );
             }
@@ -589,7 +624,7 @@ impl Checker {
             self.err(
                 "E0219",
                 format!(
-                    "函數 `{}` 宣告回傳 {ret}，但沒有 `return` 陳述句",
+                    "function `{}` declares return type `{ret}` but has no `return` statement",
                     f.name.name
                 ),
                 f.name.span,
@@ -619,15 +654,23 @@ impl Checker {
                 })),
                 Some(&id) => {
                     let n = self.sigs[id].params.len();
-                    self.err(
+                    self.err_help(
                         "E0205",
-                        format!("函數 `{name}` 需要 {n} 個參數，請寫成 `--run {name}(…)`"),
+                        format!(
+                            "function `{name}` takes {} but 0 arguments were supplied",
+                            count(n, "argument")
+                        ),
                         target.span,
+                        format!("pass the arguments: `--run {name}(…)`"),
                     );
                     None
                 }
                 None => {
-                    self.err("E0221", format!("未定義的函數 `{name}`"), target.span);
+                    self.err(
+                        "E0221",
+                        format!("cannot find function `{name}` in this program"),
+                        target.span,
+                    );
                     None
                 }
             },
@@ -641,11 +684,38 @@ impl Checker {
                         _ => TStmt::Expr(call),
                     })
             }
-            _ => unreachable!("parser 已限制 --run 的目標"),
+            _ => unreachable!("the parser only accepts function targets in `--run`"),
         };
         self.leave(old);
         result
     }
+}
+
+/// `1 argument` / `2 arguments`
+fn count(n: usize, word: &str) -> String {
+    if n == 1 {
+        format!("1 {word}")
+    } else {
+        format!("{n} {word}s")
+    }
+}
+
+/// `1 argument was` / `2 arguments were`
+fn supplied(n: usize) -> String {
+    if n == 1 {
+        "1 argument was".to_string()
+    } else {
+        format!("{n} arguments were")
+    }
+}
+
+/// `` `a`, `b`, `c` ``
+fn backticked(items: &[&str]) -> String {
+    items
+        .iter()
+        .map(|s| format!("`{s}`"))
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 /// 對整個程式做語意分析與型別檢查。
@@ -663,14 +733,19 @@ pub fn check(program: &Program) -> Result<TypedProgram, Vec<Diagnostic>> {
     for init in &program.inits {
         let lib = &init.library;
         if !stdlib::LIBRARIES.contains(&lib.name.as_str()) {
-            let avail = stdlib::LIBRARIES.join("、");
-            c.err(
+            let avail = backticked(stdlib::LIBRARIES);
+            c.err_help(
                 "E0201",
-                format!("未知的函式庫 `{}`（可用：{avail}）", lib.name),
+                format!("unknown library `{}`", lib.name),
                 lib.span,
+                format!("available libraries: {avail}"),
             );
         } else if c.is_loaded(&lib.name) {
-            c.err("E0202", format!("函式庫 `{}` 重複載入", lib.name), lib.span);
+            c.err(
+                "E0202",
+                format!("library `{}` is loaded more than once", lib.name),
+                lib.span,
+            );
         } else {
             c.loaded.push(lib.name.clone());
         }
@@ -893,7 +968,11 @@ mod tests {
         // 沒有括號就不是呼叫
         let e = check_src("f -> int {\n  return 1\n}\n--main\n  int a = f\n--end\n").unwrap_err();
         assert_eq!(e[0].code, "E0207");
-        assert!(e[0].message.contains("f()"), "{}", e[0].message);
+        assert!(
+            e[0].help.as_deref().is_some_and(|h| h.contains("f()")),
+            "{:?}",
+            e[0].help
+        );
     }
 
     #[test]

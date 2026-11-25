@@ -46,9 +46,9 @@ impl TokenKind {
             TokenKind::End => "`--end`".into(),
             TokenKind::Return => "`return`".into(),
             TokenKind::Using => "`using`".into(),
-            TokenKind::Ident(s) => format!("識別字 `{s}`"),
-            TokenKind::Int(v) => format!("整數 `{v}`"),
-            TokenKind::Str(_) => "字串".into(),
+            TokenKind::Ident(s) => format!("identifier `{s}`"),
+            TokenKind::Int(v) => format!("integer `{v}`"),
+            TokenKind::Str(_) => "string literal".into(),
             TokenKind::Plus => "`+`".into(),
             TokenKind::Minus => "`-`".into(),
             TokenKind::Star => "`*`".into(),
@@ -61,8 +61,8 @@ impl TokenKind {
             TokenKind::Comma => "`,`".into(),
             TokenKind::Dot => "`.`".into(),
             TokenKind::Assign => "`=`".into(),
-            TokenKind::Newline => "換行".into(),
-            TokenKind::Eof => "檔案結尾".into(),
+            TokenKind::Newline => "newline".into(),
+            TokenKind::Eof => "end of file".into(),
         }
     }
 }
@@ -168,7 +168,7 @@ impl<'a> Lexer<'a> {
                         other => {
                             self.errors.push(Diagnostic::new(
                                 "E0001",
-                                format!("無法識別的字元 `{other}`"),
+                                format!("unknown character `{other}`"),
                                 Span::new(line, col, 1),
                             ));
                             continue;
@@ -216,11 +216,14 @@ impl<'a> Lexer<'a> {
             "main" => TokenKind::Main,
             "end" => TokenKind::End,
             _ => {
-                self.errors.push(Diagnostic::new(
-                    "E0005",
-                    format!("未知的指令 `--{word}`（可用：--init、--run、--main、--end）"),
-                    Span::new(line, col, self.col - col),
-                ));
+                self.errors.push(
+                    Diagnostic::new(
+                        "E0005",
+                        format!("unknown directive `--{word}`"),
+                        Span::new(line, col, self.col - col),
+                    )
+                    .with_help("expected one of `--init`, `--run`, `--main`, `--end`"),
+                );
                 return;
             }
         };
@@ -243,7 +246,7 @@ impl<'a> Lexer<'a> {
             let rest = self.word();
             self.errors.push(Diagnostic::new(
                 "E0001",
-                format!("無效的數字字面值 `{digits}{rest}`"),
+                format!("invalid numeric literal `{digits}{rest}`"),
                 Span::new(line, col, self.col - col),
             ));
             return;
@@ -252,7 +255,7 @@ impl<'a> Lexer<'a> {
             Ok(v) => self.push(TokenKind::Int(v), line, col),
             Err(_) => self.errors.push(Diagnostic::new(
                 "E0004",
-                format!("整數字面值 `{digits}` 超出 int（64 位元有號整數）範圍"),
+                format!("integer literal `{digits}` is out of range for `int`"),
                 Span::new(line, col, self.col - col),
             )),
         }
@@ -267,7 +270,7 @@ impl<'a> Lexer<'a> {
                 None | Some('\n') => {
                     self.errors.push(Diagnostic::new(
                         "E0002",
-                        "字串缺少結尾的 `\"`",
+                        "unterminated string literal",
                         Span::new(line, col, 1),
                     ));
                     return;
@@ -289,14 +292,14 @@ impl<'a> Lexer<'a> {
                         Some('\n') | None => {
                             self.errors.push(Diagnostic::new(
                                 "E0002",
-                                "字串缺少結尾的 `\"`",
+                                "unterminated string literal",
                                 Span::new(line, col, 1),
                             ));
                             return;
                         }
                         Some(other) => self.errors.push(Diagnostic::new(
                             "E0003",
-                            format!("無效的跳脫字元 `\\{other}`"),
+                            format!("unknown character escape `\\{other}`"),
                             Span::new(el, ec, 2),
                         )),
                     }

@@ -6,28 +6,51 @@ use std::process::Command;
 use crate::codegen::entry_symbol;
 use crate::target::{Arch, Os, Target};
 
-/// 連結 `obj` 產生 `exe`。`linker` 為使用者以 `--linker` 指定的連結器。
-pub fn link(obj: &Path, exe: &Path, target: Target, linker: Option<&str>) -> Result<(), String> {
+/// What was used to link (for logging).
+#[derive(Debug, Clone)]
+pub struct LinkInfo {
+    /// Linker file name, e.g. `link.exe` or `rust-lld.exe`.
+    pub linker: String,
+    /// Full command line.
+    pub command: String,
+}
+
+/// Link `obj` into `exe`. `linker` is the program given with `--linker`, if any.
+pub fn link(
+    obj: &Path,
+    exe: &Path,
+    target: Target,
+    linker: Option<&str>,
+) -> Result<LinkInfo, String> {
     let mut cmd = match target.os {
         Os::Windows => windows_command(obj, exe, target, linker)?,
         Os::Linux => linux_command(obj, exe, target, linker)?,
         Os::MacOs => macos_command(obj, exe, target, linker)?,
     };
-    let output = cmd.output().map_err(|e| {
-        format!(
-            "無法執行連結器 `{}`：{e}",
-            cmd.get_program().to_string_lossy()
-        )
-    })?;
+    let program = cmd.get_program().to_string_lossy().to_string();
+    let info = LinkInfo {
+        linker: Path::new(&program)
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| program.clone()),
+        command: std::iter::once(program.clone())
+            .chain(cmd.get_args().map(|a| a.to_string_lossy().to_string()))
+            .collect::<Vec<_>>()
+            .join(" "),
+    };
+    let output = cmd
+        .output()
+        .map_err(|e| format!("failed to run linker `{program}`: {e}"))?;
     if !output.status.success() {
         return Err(format!(
-            "連結失敗（{}）：\n{}{}",
-            cmd.get_program().to_string_lossy(),
+            "linker `{}` failed ({}):\n{}{}",
+            info.linker,
+            output.status,
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         ));
     }
-    Ok(())
+    Ok(info)
 }
 
 fn is_rust_lld(program: &str) -> bool {
@@ -127,7 +150,7 @@ fn windows_command(
             // 沒有安裝 ARM64 版工具組時，x64 版 link.exe 也能透過 /MACHINE:ARM64 產生 ARM64 執行檔。
             .or_else(|| find_msvc_tools::find("x86_64", "link.exe"))
             .or_else(|| find_in_path("lld-link").map(Command::new))
-            .ok_or("找不到 Windows 連結器：請安裝 Visual Studio Build Tools（C++ 工作負載），或以 --linker 指定 lld-link")?,
+            .ok_or("no linker found for Windows targets: install Visual Studio Build Tools (\"Desktop development with C++\") or pass `--linker lld-link`")?,
     };
     cmd.arg("/NOLOGO")
         .arg("/SUBSYSTEM:CONSOLE")
@@ -169,7 +192,7 @@ fn linux_command(
                 Command::new("ld")
             } else {
                 return Err(format!(
-                    "找不到可連結 {target} 的連結器：請安裝 ld.lld，或以 --linker 指定，或改用 --emit obj"
+                    "no linker found for {target}: install `ld.lld`, pass `--linker <path>`, or use `--emit obj`"
                 ));
             }
         }
@@ -206,7 +229,7 @@ fn macos_command(
         None if host.is_some_and(|h| h.os == Os::MacOs) => "cc".to_string(),
         None => {
             return Err(format!(
-                "連結 {target} 需要 macOS 的 SDK 與連結器：請在 macOS 上編譯，或改用 --emit obj 只產生目的檔"
+                "no linker found for {target}: linking requires the macOS SDK; build on macOS, or use `--emit obj` to produce only an object file"
             ));
         }
     };

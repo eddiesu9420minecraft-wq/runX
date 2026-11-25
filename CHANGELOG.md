@@ -2,6 +2,17 @@
 
 ## v0.0.2 — 2026-11-25
 
+### 修正：英文 CLI 與編譯器日誌
+- runxc 所有使用者可見的文字（CLI、`--help`、語法／型別錯誤、警告、`runx.toml` 設定錯誤、連結器錯誤、專案建立與清理、防毒軟體干擾提示）統一為英文；錯誤碼與位置不變
+- 診斷訊息採用 Rust 編譯器格式，修正建議改為獨立的 `= help:` 行（`check --message-format json` 新增 `help` 欄位）
+- 新增統一的日誌模組：`[ HH:MM:SS ] LEVEL Message`（INFO、BUILD、LINK、OK、WARN、ERROR、RUN、EXIT、DEBUG），寫到 stderr
+- 顯示實際量測的編譯耗時、連結耗時、輸出檔案大小、目標平台與 CPU 架構、最佳化等級、程式結束碼與執行耗時
+- 新增 `--verbose`、`--quiet`、`--debug`、`--no-color`；自動偵測 ANSI 顏色（`NO_COLOR`、`FORCE_COLOR`、Windows 虛擬終端處理）
+- 使用者程式的 stdout（`io.print`、`io.write`、Shell）不加時間戳；產生的原生程式不含任何日誌程式碼
+- VS Code 擴充套件介面與診斷改為英文，並顯示 `help:` 建議
+- 新增英文 README（`README.en.md`）
+- 新增 11 個日誌測試（Rust 測試共 129 個）
+
 ### 語言
 - **自訂函數**：`名稱(參數) -> 回傳型別 { … }`，不使用 `fn` 等關鍵字；無參數函數可省略括號
 - `int` / `string` 參數與回傳值；未宣告回傳型別即為 void；`return`

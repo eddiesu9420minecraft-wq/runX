@@ -99,7 +99,7 @@ fn help_flag() {
     assert!(out.status.success());
     let text = String::from_utf8_lossy(&out.stdout);
     for needle in [
-        "用法",
+        "USAGE",
         "--target",
         "--emit",
         "aarch64-linux",
@@ -259,7 +259,10 @@ fn error_reports_line_and_column() {
         "err_undefined",
         "--init using io\n--run\n    io.print(mesage)\n--end\n",
     );
-    assert!(err.contains("error[E0207]: 未定義的變數 `mesage`"), "{err}");
+    assert!(
+        err.contains("error[E0207]: cannot find variable `mesage` in this scope"),
+        "{err}"
+    );
     assert!(err.contains("bad.rux:3:14"), "{err}");
     assert!(err.contains("3 |     io.print(mesage)"), "{err}");
     assert!(err.contains("             ^^^^^^"), "{err}");
@@ -296,15 +299,16 @@ fn error_syntax_and_count() {
         "--init using io\n--run\n  int a = (1 + 2\n  io.print(1 +)\n",
     );
     assert!(
-        err.contains("error[E0101]: 預期 `)`，但遇到 換行") && err.contains("bad.rux:3:17"),
+        err.contains("error[E0101]: expected `)`, found newline") && err.contains("bad.rux:3:17"),
         "{err}"
     );
     assert!(
-        err.contains("error[E0101]: 預期 運算式，但遇到 `)`") && err.contains("bad.rux:4:15"),
+        err.contains("error[E0101]: expected an expression, found `)`")
+            && err.contains("bad.rux:4:15"),
         "{err}"
     );
     assert!(err.contains("error[E0103]"), "{err}");
-    assert!(err.contains("共 3 個錯誤"), "{err}");
+    assert!(err.contains("due to 3 previous errors"), "{err}");
 }
 
 #[test]
@@ -314,7 +318,7 @@ fn error_lexer_stops_before_parse() {
         err.contains("error[E0001]") && err.contains("bad.rux:2:13"),
         "{err}"
     );
-    assert!(err.contains("共 1 個錯誤"), "{err}");
+    assert!(err.contains("due to 1 previous error"), "{err}");
 }
 
 // ───────────── 跨架構產物 ─────────────
@@ -443,7 +447,7 @@ fn link_for(target: &str) -> Option<Vec<u8>> {
         exe.to_str().unwrap(),
     ]);
     let err = String::from_utf8_lossy(&out.stderr);
-    if !out.status.success() && err.contains("找不到") {
+    if !out.status.success() && err.contains("no linker found") {
         eprintln!("略過 {target}：{err}");
         return None;
     }

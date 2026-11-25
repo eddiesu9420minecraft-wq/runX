@@ -1,38 +1,38 @@
 # runX Language Support
 
-runX 語言（`.rux`）的 VS Code 擴充套件，對應 runX **v0.0.2**。
+VS Code support for the runX language (`.rux`), matching runX **v0.0.2**.
 
-## 功能
+## Features
 
-- 語法高亮：`--init using`、`--run`、`--main` … `--end`、自訂函數、參數、`return`、`->` 回傳型別、`shell(…)`
-- 自訂函數的**自動補全**、**Hover**（顯示簽章）、**跳轉至定義**（F12）、**大綱與符號列表**
-- **編譯錯誤診斷**：呼叫 `runxc check --message-format json`，只檢查、不建置也不執行
-- **runx.toml**：專案識別、設定鍵與 `build.target` 的補全、設定說明、設定錯誤提示
-- 自動縮排、括號配對、程式碼片段（`--main`、`--run`、`func`、`funcr` …）
+- Syntax highlighting: `--init using`, `--run`, `--main` … `--end`, function declarations, parameters, `return`, `->` return types, `shell(…)`
+- **Completion**, **hover** (function signatures), **go to definition** (F12) and **outline / document symbols** for user functions
+- **Diagnostics** from `runxc check --message-format json` (checks only; never builds or runs anything), including the compiler's `help:` suggestions
+- **runx.toml**: project detection, key and `build.target` completion, hover documentation, configuration errors
+- Auto-indentation, bracket matching and snippets (`--main`, `--run`, `func`, `funcr`, …)
 
-## 建置與執行
+## Building and running
 
-編輯器右上角：
+Editor title bar buttons:
 
-| 按鈕 | 動作 |
+| Button | Action |
 | --- | --- |
-| Build | 有 runx.toml 時執行 `runxc build`（依 `auto_run` 決定是否執行）；單檔時只編譯 |
-| Build Only | `runxc build --no-run`；單檔時只編譯 |
-| Run | `runxc run`；單檔時編譯成功後執行產生的原生程式 |
-| Select Target | 選擇目標架構（狀態列也會顯示） |
+| Build | `runxc build` when a runx.toml is found (runs the program only if `auto_run = true`); otherwise compiles the single file |
+| Build Only | `runxc build --no-run`; otherwise compiles the single file |
+| Run | `runxc run`; for a single file, compiles and then runs the native program if compilation succeeded |
+| Select Target | Choose the target platform and CPU architecture (also shown in the status bar) |
 
-**F5**：建置並執行。這只是方便的快捷鍵，**目前沒有原生斷點除錯功能**。
+**F5** builds and runs. It is a shortcut only: **native breakpoint debugging is not available**.
 
-所有建置與執行都交給 `runxc` 完成；擴充套件本身不含任何 runX 直譯器。
+All building and running is done by `runxc`; the extension contains no runX interpreter.
 
-## 安全性
+## Security
 
-- 遵守 VS Code **Workspace Trust**：在未受信任的工作區中，不會建置、不會執行原生程式或 Shell 指令，也不會採用工作區設定中的 `runx.compilerPath`。
-- `shell("…")` 會在產生的程式**執行時**把指令交給系統 Shell，請勿把不受信任的文字放進指令中。
+- Honors VS Code **Workspace Trust**: in an untrusted workspace the extension never builds, never runs native programs or shell commands, and ignores the workspace value of `runx.compilerPath`.
+- `shell("…")` hands its command to the system shell when the compiled program runs. Never put untrusted text into a shell command.
 
-## 設定
+## Settings
 
-| 設定 | 預設 | 說明 |
+| Setting | Default | Description |
 | --- | --- | --- |
-| `runx.compilerPath` | `runxc` | runxc 的路徑 |
-| `runx.diagnostics.onType` | `true` | 輸入時即時檢查 |
+| `runx.compilerPath` | `runxc` | Path to the runxc compiler |
+| `runx.diagnostics.onType` | `true` | Check for errors while typing |

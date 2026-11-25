@@ -1,6 +1,6 @@
 'use strict';
-// 以模擬的 vscode API 載入擴充套件，驗證命令註冊、Workspace Trust 與各項語言功能。
-// （這不是在真正的 VS Code 中執行；UI 行為需另行手動確認。）
+// Loads the extension against a mocked vscode API and checks commands, Workspace Trust and language features.
+// (This does not run inside real VS Code; UI behaviour still needs a manual check.)
 const test = require('node:test');
 const assert = require('node:assert');
 const Module = require('module');
@@ -122,7 +122,7 @@ function doc(text, languageId = 'runx') {
   };
 }
 
-test('啟用時註冊所有命令與語言功能', () => {
+test('registers all commands and language features on activation', () => {
   ext.activate({ subscriptions: { push() {} }, workspaceState: { get: (k, d) => d, update: async () => {} } });
   for (const id of ['runx.build', 'runx.buildOnly', 'runx.run', 'runx.selectTarget']) {
     assert.ok(calls.commands[id], id);
@@ -133,17 +133,17 @@ test('啟用時註冊所有命令與語言功能', () => {
   }
 });
 
-test('未受信任的工作區不會建置或執行', async () => {
+test('untrusted workspaces never build or run', async () => {
   vscodeMock.workspace.isTrusted = false;
   for (const id of ['runx.build', 'runx.buildOnly', 'runx.run']) await calls.commands[id]();
   assert.strictEqual(calls.tasks.length, 0);
   assert.strictEqual(calls.warnings.length, 3);
-  assert.match(calls.warnings[0], /未受信任/);
+  assert.match(calls.warnings[0], /not trusted/);
 });
 
 const src = '--init using io\nadd(int a, int b) -> int {\n    return a + b\n}\nmain {\n    io.print(add(1, 2))\n}\n--run main\n';
 
-test('大綱、跳轉與 Hover', () => {
+test('outline, go to definition and hover', () => {
   const d = doc(src);
   const symbols = ext.providers.documentSymbols.provideDocumentSymbols(d);
   assert.deepStrictEqual(symbols.map((s) => s.name), ['add', 'main', '--run main']);
@@ -156,7 +156,7 @@ test('大綱、跳轉與 Hover', () => {
   assert.match(lib.contents.value, /io\.print/);
 });
 
-test('自動補全：自訂函數、函式庫成員與 --run', () => {
+test('completion: functions, library members and --run', () => {
   const d = doc(src + '    io.\n--run \n');
   const all = ext.providers.completion.provideCompletionItems(d, new Position(5, 4));
   const add = all.find((i) => i.label === 'add');
@@ -168,7 +168,7 @@ test('自動補全：自訂函數、函式庫成員與 --run', () => {
   assert.strictEqual(run.find((i) => i.label === 'main').insertText.value, 'main');
 });
 
-test('runx.toml 的補全與 Hover', () => {
+test('runx.toml completion and hover', () => {
   const d = doc('[project]\nname = "a"\n\n[build]\ntarget = "\n\nauto_run = false\n', 'runx-toml');
   const keys = ext.providers.manifestCompletion.provideCompletionItems(d, new Position(2, 0));
   assert.deepStrictEqual(keys.map((k) => k.label), ['name', 'version', 'entry']);

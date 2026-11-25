@@ -13,23 +13,23 @@ const TARGETS = [
 
 const KEYS = {
   project: {
-    name: { value: '"MyApp"', doc: '專案名稱（必填）。' },
-    version: { value: '"0.0.1"', doc: '專案版本。預設 "0.0.1"。' },
-    entry: { value: '"main.rux"', doc: '入口原始碼，相對於 runx.toml 所在目錄。預設 "main.rux"。' },
+    name: { value: '"MyApp"', doc: 'Project name (required).' },
+    version: { value: '"0.0.1"', doc: 'Project version. Default: "0.0.1".' },
+    entry: { value: '"main.rux"', doc: 'Entry source file, relative to the directory of runx.toml. Default: "main.rux".' },
   },
   build: {
     target: {
       value: '"native"',
-      doc: '編譯目標：' + TARGETS.map((t) => `\`${t}\``).join('、') + '。預設 "native"（目前平台）。',
+      doc: 'Compilation target: ' + TARGETS.map((t) => `\`${t}\``).join(', ') + '. Default: "native" (the host platform).',
     },
-    output: { value: '"build/app.exe"', doc: '編譯產物路徑，相對於 runx.toml 所在目錄。預設 "build/<name>"。' },
+    output: { value: '"build/app.exe"', doc: 'Output path, relative to the directory of runx.toml. Default: "build/<name>".' },
     optimization: {
       value: '2',
-      doc: '最佳化等級：0 = Cranelift `none`、1 = `speed`、2 = `speed_and_size`。預設 2。',
+      doc: 'Optimization level: 0 = Cranelift `none`, 1 = `speed`, 2 = `speed_and_size`. Default: 2.',
     },
     auto_run: {
       value: 'false',
-      doc: '`runxc build` 成功建立原生執行檔後是否自動執行它。預設 false，避免意外執行程式。',
+      doc: 'Whether `runxc build` runs the native executable after a successful build. Default: false, so programs never run by accident.',
     },
   },
 };

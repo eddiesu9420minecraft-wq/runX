@@ -1,5 +1,5 @@
 'use strict';
-// 用 VS Code 本身採用的 TextMate 引擎（vscode-textmate + Oniguruma）驗證語法高亮規則。
+// Checks the grammar with the TextMate engine VS Code itself uses (vscode-textmate + Oniguruma).
 const test = require('node:test');
 const assert = require('node:assert');
 const fs = require('fs');
@@ -44,7 +44,7 @@ function tokenize(grammar, text) {
 
 const has = (tokens, text, scope) => tokens.some(([t, s]) => t === text && s === scope);
 
-test('runX 語法高亮', { skip: !vsctm }, async () => {
+test('runX syntax highlighting', { skip: !vsctm }, async () => {
   const g = await loadGrammar('runx.tmLanguage.json', 'source.runx');
   const src = fs.readFileSync(path.join(__dirname, '../../../examples/v002_acceptance.rux'), 'utf8');
   const t = tokenize(g, src + '\n// 註解\nf(string s) {\n    io.print("a\\n")\n}\n--run add(1, 2)\n');
@@ -69,13 +69,13 @@ test('runX 語法高亮', { skip: !vsctm }, async () => {
     ['string', 'storage.type.runx'],
   ];
   for (const [text, scope] of expect) {
-    assert.ok(has(t, text, scope), `${text} 應為 ${scope}；實際：${JSON.stringify(t.filter(([x]) => x === text))}`);
+    assert.ok(has(t, text, scope), `${text} should be ${scope}; got ${JSON.stringify(t.filter(([x]) => x === text))}`);
   }
   // 呼叫 add(...) 不應被當成宣告
   assert.ok(has(t, 'add', 'entity.name.function.call.runx'));
 });
 
-test('runx.toml 語法高亮', { skip: !vsctm }, async () => {
+test('runx.toml syntax highlighting', { skip: !vsctm }, async () => {
   const g = await loadGrammar('runx-toml.tmLanguage.json', 'source.runx-toml');
   const t = tokenize(g, '[build]\nauto_run = true\nturbo = 1\n');
   assert.ok(has(t, 'build', 'entity.name.section.toml'));

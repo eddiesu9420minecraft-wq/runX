@@ -70,6 +70,25 @@ impl Target {
     }
 }
 
+impl Target {
+    /// CPU architecture name, e.g. `x86_64` or `ARM64`.
+    pub fn arch_name(&self) -> &'static str {
+        match self.arch {
+            Arch::X86_64 => "x86_64",
+            Arch::Aarch64 => "ARM64",
+        }
+    }
+
+    /// Operating system name, e.g. `Windows`.
+    pub fn os_name(&self) -> &'static str {
+        match self.os {
+            Os::Windows => "Windows",
+            Os::Linux => "Linux",
+            Os::MacOs => "macOS",
+        }
+    }
+}
+
 impl fmt::Display for Target {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let arch = match self.arch {
@@ -111,7 +130,10 @@ impl FromStr for Target {
 }
 
 fn unknown(s: &str) -> String {
-    format!("不支援的目標 `{s}`（可用：{}）", ALL_TARGETS.join("、"))
+    format!(
+        "unsupported target `{s}` (supported: {})",
+        ALL_TARGETS.join(", ")
+    )
 }
 
 #[cfg(test)]
