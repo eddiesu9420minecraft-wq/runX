@@ -1,0 +1,14 @@
+--init using io
+--init using string
+sum(int a, int b, int c, int d, int e, int f, int g, int h, int i, int j, string s) -> int {
+    return a + b * 2 + c * 3 + d * 4 + e * 5 + f * 6 + g * 7 + h * 8 + i * 9 + j * 10 + string.len(s) * 100
+}
+id(string s) -> string {
+    return s
+}
+--main
+    io.print(sum(1, 1, 1, 1, 1, 1, 1, 1, 1, 1, "abc"))
+    io.print(id("字串回傳"))
+    int max = 9223372036854775807
+    io.print(-max - 1)
+--end

@@ -1,6 +1,6 @@
 [package]
 name = "runxc"
-version = "0.0.1"
+version = "0.0.2"
 edition = "2024"
 description = "runX 語言的 AOT 原生編譯器"
 license = "MIT"
@@ -21,9 +21,14 @@ cranelift-module = "0.138.0"
 cranelift-object = "0.138.0"
 target-lexicon = "0.13.6"
 find-msvc-tools = "0.1.15"
+serde = { version = "1.0.229", features = ["derive"] }
+toml = "1.2.3"
+serde_json = "1.0.154"
+sha2 = "0.11.1"
 
 [dev-dependencies]
 object = { version = "0.40.0", default-features = false, features = ["read", "std"] }
+serde_json = "1.0.154"
 
 [profile.release]
 opt-level = 3

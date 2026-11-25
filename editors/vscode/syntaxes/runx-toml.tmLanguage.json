@@ -1,0 +1,32 @@
+{
+  "name": "runX Project (runx.toml)",
+  "scopeName": "source.runx-toml",
+  "patterns": [
+    { "match": "#.*$", "name": "comment.line.number-sign.toml" },
+    {
+      "match": "^\\s*(\\[)([A-Za-z_]+)(\\])",
+      "captures": {
+        "1": { "name": "punctuation.definition.table.toml" },
+        "2": { "name": "entity.name.section.toml" },
+        "3": { "name": "punctuation.definition.table.toml" }
+      }
+    },
+    {
+      "match": "^\\s*(name|version|entry|target|output|optimization|auto_run)\\s*(=)",
+      "captures": {
+        "1": { "name": "support.type.property-name.runx-toml" },
+        "2": { "name": "keyword.operator.assignment.toml" }
+      }
+    },
+    {
+      "match": "^\\s*([A-Za-z0-9_-]+)\\s*(=)",
+      "captures": {
+        "1": { "name": "invalid.deprecated.unknown-key.runx-toml" },
+        "2": { "name": "keyword.operator.assignment.toml" }
+      }
+    },
+    { "match": "\"(?:[^\"\\\\]|\\\\.)*\"", "name": "string.quoted.double.toml" },
+    { "match": "\\b(true|false)\\b", "name": "constant.language.boolean.toml" },
+    { "match": "\\b\\d+\\b", "name": "constant.numeric.integer.toml" }
+  ]
+}

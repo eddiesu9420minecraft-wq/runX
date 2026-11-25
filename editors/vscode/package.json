@@ -1,0 +1,168 @@
+{
+  "name": "runx-language-support",
+  "displayName": "runX Language Support",
+  "description": "runX（.rux）語法高亮、自動補全、Hover、跳轉、大綱、runx.toml 提示，以及透過 runxc 建置與執行",
+  "version": "0.0.2",
+  "publisher": "runx",
+  "license": "MIT",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Programming Languages",
+    "Snippets"
+  ],
+  "keywords": [
+    "runx",
+    "rux",
+    "cranelift",
+    "aot"
+  ],
+  "main": "./extension.js",
+  "activationEvents": [
+    "workspaceContains:**/runx.toml"
+  ],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": "limited",
+      "description": "在未受信任的工作區中，runX 只提供語法高亮與編輯功能；不會建置或執行原生程式與 Shell 指令，也不會使用工作區設定中的 runx.compilerPath。",
+      "restrictedConfigurations": [
+        "runx.compilerPath"
+      ]
+    }
+  },
+  "contributes": {
+    "languages": [
+      {
+        "id": "runx",
+        "aliases": [
+          "runX",
+          "rux"
+        ],
+        "extensions": [
+          ".rux"
+        ],
+        "configuration": "./language-configuration.json"
+      },
+      {
+        "id": "runx-toml",
+        "aliases": [
+          "runX Project (runx.toml)"
+        ],
+        "filenames": [
+          "runx.toml"
+        ],
+        "configuration": "./toml-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "runx",
+        "scopeName": "source.runx",
+        "path": "./syntaxes/runx.tmLanguage.json"
+      },
+      {
+        "language": "runx-toml",
+        "scopeName": "source.runx-toml",
+        "path": "./syntaxes/runx-toml.tmLanguage.json"
+      }
+    ],
+    "snippets": [
+      {
+        "language": "runx",
+        "path": "./snippets/runx.json"
+      }
+    ],
+    "taskDefinitions": [
+      {
+        "type": "runx",
+        "properties": {
+          "command": {
+            "type": "string",
+            "description": "runxc 子指令"
+          }
+        }
+      }
+    ],
+    "commands": [
+      {
+        "command": "runx.build",
+        "title": "Build",
+        "category": "runX",
+        "icon": "$(tools)"
+      },
+      {
+        "command": "runx.buildOnly",
+        "title": "Build Only",
+        "category": "runX",
+        "icon": "$(package)"
+      },
+      {
+        "command": "runx.run",
+        "title": "Run",
+        "category": "runX",
+        "icon": "$(play)"
+      },
+      {
+        "command": "runx.selectTarget",
+        "title": "Select Target",
+        "category": "runX",
+        "icon": "$(target)"
+      }
+    ],
+    "menus": {
+      "editor/title": [
+        {
+          "command": "runx.build",
+          "when": "resourceLangId == runx || resourceLangId == runx-toml",
+          "group": "navigation@1"
+        },
+        {
+          "command": "runx.buildOnly",
+          "when": "resourceLangId == runx || resourceLangId == runx-toml",
+          "group": "navigation@2"
+        },
+        {
+          "command": "runx.run",
+          "when": "resourceLangId == runx || resourceLangId == runx-toml",
+          "group": "navigation@3"
+        },
+        {
+          "command": "runx.selectTarget",
+          "when": "resourceLangId == runx || resourceLangId == runx-toml",
+          "group": "navigation@4"
+        }
+      ]
+    },
+    "keybindings": [
+      {
+        "command": "runx.run",
+        "key": "f5",
+        "when": "editorLangId == runx && !inDebugMode"
+      }
+    ],
+    "configuration": {
+      "title": "runX",
+      "properties": {
+        "runx.compilerPath": {
+          "type": "string",
+          "default": "runxc",
+          "scope": "machine-overridable",
+          "description": "runxc 編譯器的路徑（未受信任的工作區不會採用工作區層級的設定）。"
+        },
+        "runx.diagnostics.onType": {
+          "type": "boolean",
+          "default": true,
+          "description": "輸入時以 runxc check 即時檢查錯誤（只檢查，不建置也不執行）。"
+        }
+      }
+    }
+  },
+  "scripts": {
+    "test": "node --test test/"
+  },
+  "devDependencies": {
+    "vscode-oniguruma": "^2.0.1",
+    "vscode-textmate": "^9.3.2"
+  }
+}

@@ -1,0 +1,31 @@
+// 自訂函數：參數、回傳值、互相呼叫、前向引用
+--init using io
+--init using string
+
+multiply(int a, int b) -> int {
+    return a * b
+}
+
+calculate(int x) -> int {
+    return multiply(x, 2)   // 呼叫前面宣告的函數
+}
+
+banner(string title) {
+    io.write("== ")
+    io.write(title)
+    io.print(" ==")
+}
+
+main {
+    banner("runX v0.0.2")
+    io.print(calculate(100))
+    io.print(square(12))    // 前向引用：square 宣告在後面
+}
+
+square(int n) -> int {
+    int result = n * n      // 區域變數只存在於這個函數內
+    return result
+}
+
+--run main
+--run banner("done")

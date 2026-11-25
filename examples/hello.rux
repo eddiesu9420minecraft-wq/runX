@@ -1,7 +1,7 @@
 --init using string
 --init using io
 
---run
+--main
     string message = "Hello, runX!"
     io.print(message)
 --end

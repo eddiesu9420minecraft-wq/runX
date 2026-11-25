@@ -1,0 +1,84 @@
+'use strict';
+// 用 VS Code 本身採用的 TextMate 引擎（vscode-textmate + Oniguruma）驗證語法高亮規則。
+const test = require('node:test');
+const assert = require('node:assert');
+const fs = require('fs');
+const path = require('path');
+
+let vsctm;
+let oniguruma;
+try {
+  vsctm = require('vscode-textmate');
+  oniguruma = require('vscode-oniguruma');
+} catch {
+  // 尚未安裝開發相依套件時略過（npm install 後才會執行）。
+}
+
+async function loadGrammar(file, scope) {
+  const wasm = fs.readFileSync(require.resolve('vscode-oniguruma/release/onig.wasm')).buffer;
+  await oniguruma.loadWASM(wasm);
+  const registry = new vsctm.Registry({
+    onigLib: Promise.resolve({
+      createOnigScanner: (p) => new oniguruma.OnigScanner(p),
+      createOnigString: (s) => new oniguruma.OnigString(s),
+    }),
+    loadGrammar: async (s) =>
+      s === scope ? vsctm.parseRawGrammar(fs.readFileSync(path.join(__dirname, '..', 'syntaxes', file), 'utf8'), file) : null,
+  });
+  return registry.loadGrammar(scope);
+}
+
+function tokenize(grammar, text) {
+  const out = [];
+  let state = vsctm.INITIAL;
+  for (const line of text.split('\n')) {
+    const r = grammar.tokenizeLine(line, state);
+    for (const t of r.tokens) {
+      const s = line.slice(t.startIndex, t.endIndex);
+      if (s.trim()) out.push([s, t.scopes[t.scopes.length - 1]]);
+    }
+    state = r.ruleStack;
+  }
+  return out;
+}
+
+const has = (tokens, text, scope) => tokens.some(([t, s]) => t === text && s === scope);
+
+test('runX 語法高亮', { skip: !vsctm }, async () => {
+  const g = await loadGrammar('runx.tmLanguage.json', 'source.runx');
+  const src = fs.readFileSync(path.join(__dirname, '../../../examples/v002_acceptance.rux'), 'utf8');
+  const t = tokenize(g, src + '\n// 註解\nf(string s) {\n    io.print("a\\n")\n}\n--run add(1, 2)\n');
+  const expect = [
+    ['--init', 'keyword.control.directive.init.runx'],
+    ['using', 'keyword.other.using.runx'],
+    ['shell', 'entity.name.namespace.library.runx'],
+    ['main', 'entity.name.function.declaration.runx'],
+    ['add', 'entity.name.function.declaration.runx'],
+    ['a', 'variable.parameter.runx'],
+    ['->', 'keyword.operator.arrow.runx'],
+    ['return', 'keyword.control.return.runx'],
+    ['--run', 'keyword.control.directive.run.runx'],
+    ['shell', 'support.function.builtin.shell.runx'],
+    ['--main', 'keyword.control.directive.runx'],
+    ['--end', 'keyword.control.directive.runx'],
+    ['print', 'support.function.library.runx'],
+    ['100', 'constant.numeric.integer.runx'],
+    ['// 註解', 'comment.line.double-slash.runx'],
+    ['\\n', 'constant.character.escape.runx'],
+    ['s', 'variable.parameter.runx'],
+    ['string', 'storage.type.runx'],
+  ];
+  for (const [text, scope] of expect) {
+    assert.ok(has(t, text, scope), `${text} 應為 ${scope}；實際：${JSON.stringify(t.filter(([x]) => x === text))}`);
+  }
+  // 呼叫 add(...) 不應被當成宣告
+  assert.ok(has(t, 'add', 'entity.name.function.call.runx'));
+});
+
+test('runx.toml 語法高亮', { skip: !vsctm }, async () => {
+  const g = await loadGrammar('runx-toml.tmLanguage.json', 'source.runx-toml');
+  const t = tokenize(g, '[build]\nauto_run = true\nturbo = 1\n');
+  assert.ok(has(t, 'build', 'entity.name.section.toml'));
+  assert.ok(has(t, 'auto_run', 'support.type.property-name.runx-toml'));
+  assert.ok(has(t, 'turbo', 'invalid.deprecated.unknown-key.runx-toml'));
+});

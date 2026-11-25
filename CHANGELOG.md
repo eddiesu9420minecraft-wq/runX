@@ -1,5 +1,45 @@
 # 變更紀錄
 
+## v0.0.2 — 2026-11-25
+
+### 語言
+- **自訂函數**：`名稱(參數) -> 回傳型別 { … }`，不使用 `fn` 等關鍵字；無參數函數可省略括號
+- `int` / `string` 參數與回傳值；未宣告回傳型別即為 void；`return`
+- 獨立的函數作用域、前向引用、互相呼叫、遞迴的底層機制
+- **`--main` … `--end`** 主要程式區塊（每份程式最多一個，可省略）
+- **單行 `--run`**：`--run 函數`、`--run 函數(參數)`、`--run shell("…")`
+- 所有 `--run` 與 `--main` 依原始碼順序執行，整合在同一個原生進入點
+- 已淘汰：v0.0.1 的多行 `--run` … `--end`（仍可使用，顯示警告 W0001）
+- 名為 `main` 的函數是普通函數，不會自動執行
+
+### 標準函式庫
+- 新增 `shell` 函式庫：`shell(cmd) -> int`
+  - Windows：`CreateProcessW` + 系統目錄的 `cmd.exe`，UTF-16 指令
+  - Linux：`clone` + `execve("/bin/sh")` + `wait4` 系統呼叫
+  - macOS：libSystem `posix_spawn` + `waitpid`（未測試）
+
+### 編譯器
+- AST / Typed AST / IR 加入函數、參數、呼叫、return、作用域與執行指令
+- 每個函數都編譯成原生函數，遵守平台呼叫慣例
+- 只產生用到的執行期與可到達的函數（Hello World 變得更小）
+- 新診斷：E0106、E0108、E0109、E0213、E0214、E0216–E0221、W0001、W0002
+- 最佳化等級對應 Cranelift `opt_level`（`-O 0|1|2`）
+
+### 專案系統與 CLI
+- `runx.toml`（serde + toml）：`[project]` name / version / entry；`[build]` target / output / optimization / auto_run
+- `runxc new`、`init`、`build`、`build --no-run`、`run`、`clean`、`check [--message-format json]`
+- 編譯失敗絕不執行舊產物；跨平台產物不會被執行；傳遞被執行程式的結束碼
+- 產物的 SHA-256 紀錄、PE / ELF / Mach-O 結構驗證、防毒掃描造成的暫時性存取錯誤有限重試
+
+### VS Code 擴充套件 0.0.2（新）
+- 語法高亮、自動補全、Hover、跳轉、大綱、`runx.toml` 支援、錯誤診斷
+- Build / Build Only / Run / Select Target 按鈕與 F5；遵守 Workspace Trust
+
+### 驗證
+- 116 個 Rust 測試（含 v0.0.1 的全部 47 個）、12 個擴充套件測試
+- 跨架構：113 PASS / 0 FAIL / 44 未驗證（ARM64 Windows 與 macOS 未實際執行）
+
+
 ## v0.0.1 — 2026-11-25
 
 首個版本。

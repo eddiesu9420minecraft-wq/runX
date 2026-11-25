@@ -36,9 +36,17 @@ impl fmt::Display for Span {
     }
 }
 
-/// 一則編譯錯誤。
+/// 診斷等級。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Severity {
+    Error,
+    Warning,
+}
+
+/// 一則編譯錯誤或警告。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Diagnostic {
+    pub severity: Severity,
     pub code: &'static str,
     pub message: String,
     pub span: Span,
@@ -47,9 +55,28 @@ pub struct Diagnostic {
 impl Diagnostic {
     pub fn new(code: &'static str, message: impl Into<String>, span: Span) -> Self {
         Diagnostic {
+            severity: Severity::Error,
             code,
             message: message.into(),
             span,
+        }
+    }
+
+    pub fn warning(code: &'static str, message: impl Into<String>, span: Span) -> Self {
+        Diagnostic {
+            severity: Severity::Warning,
+            ..Diagnostic::new(code, message, span)
+        }
+    }
+
+    pub fn is_error(&self) -> bool {
+        self.severity == Severity::Error
+    }
+
+    pub fn level(&self) -> &'static str {
+        match self.severity {
+            Severity::Error => "error",
+            Severity::Warning => "warning",
         }
     }
 
@@ -58,8 +85,13 @@ impl Diagnostic {
         let line_no = self.span.line.to_string();
         let pad = " ".repeat(line_no.len());
         let mut out = format!(
-            "error[{}]: {}\n{pad}--> {}:{}:{}\n",
-            self.code, self.message, file, self.span.line, self.span.col
+            "{}[{}]: {}\n{pad}--> {}:{}:{}\n",
+            self.level(),
+            self.code,
+            self.message,
+            file,
+            self.span.line,
+            self.span.col
         );
         if let Some(text) = source
             .lines()
@@ -84,8 +116,12 @@ impl fmt::Display for Diagnostic {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "{}:{}: error[{}]: {}",
-            self.span.line, self.span.col, self.code, self.message
+            "{}:{}: {}[{}]: {}",
+            self.span.line,
+            self.span.col,
+            self.level(),
+            self.code,
+            self.message
         )
     }
 }

@@ -1,0 +1,2 @@
+--init using shell
+--run shell("mkdir -p /tmp/runx-測試 && echo 中文內容 > /tmp/runx-測試/檔案.txt && cat /tmp/runx-測試/檔案.txt && rm -rf /tmp/runx-測試")

@@ -1,0 +1,11 @@
+// Shell 指令（在產生的原生程式執行時才執行，編譯期間不會執行）
+--init using io
+--init using shell
+
+--run shell("echo Hello from the shell")
+
+--main
+    int code = shell("exit 3")
+    io.write("exit code: ")
+    io.print(code)
+--end

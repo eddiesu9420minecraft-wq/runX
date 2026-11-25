@@ -1,8 +1,12 @@
-//! 靜態型別檢查：AST → 已標註型別的程式（typed AST）。
+//! 語意分析與靜態型別檢查：AST → 已標註型別的程式（typed AST）。
+//!
+//! 檢查分兩階段：
+//! 1. 收集所有函數簽章（因此函數可以前向引用、互相呼叫與遞迴）。
+//! 2. 逐一檢查函數本體、`--run` 指令與 `--main` 區塊；每個函數與 `--main` 都有獨立的作用域。
 
 use std::collections::HashMap;
 
-use crate::ast::{BinOp, Expr, ExprKind, Program, Stmt};
+use crate::ast::{BinOp, EntryItem, Expr, ExprKind, FunctionDecl, Ident, Program, Stmt};
 use crate::diagnostic::{Diagnostic, Span};
 use crate::stdlib::{self, Builtin, Param};
 use crate::types::Type;
@@ -15,6 +19,21 @@ pub struct Local {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TypedProgram {
+    /// 自訂函數（索引即 `TExprKind::FnCall::func`）
+    pub functions: Vec<TFunction>,
+    /// 進入點（`--main` 區塊）的區域變數
+    pub locals: Vec<Local>,
+    /// 進入點依序執行的陳述句：`--run` 指令與 `--main` 區塊的內容
+    pub body: Vec<TStmt>,
+    pub warnings: Vec<Diagnostic>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TFunction {
+    pub name: String,
+    /// 參數型別；參數同時也是 `locals` 的前幾個元素
+    pub params: Vec<Type>,
+    pub ret: Type,
     pub locals: Vec<Local>,
     pub body: Vec<TStmt>,
 }
@@ -31,6 +50,9 @@ pub enum TStmt {
         value: TExpr,
     },
     Expr(TExpr),
+    Return(Option<TExpr>),
+    /// `--run shell(…)`：執行 Shell 指令，結束碼非 0 時以該結束碼結束整個程式
+    RunShell(TExpr),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -54,14 +76,44 @@ pub enum TExprKind {
         builtin: Builtin,
         args: Vec<TExpr>,
     },
+    /// 呼叫自訂函數
+    FnCall {
+        func: usize,
+        args: Vec<TExpr>,
+    },
+}
+
+/// 函數簽章（第一階段收集）。
+struct FnSig {
+    name: String,
+    params: Vec<Type>,
+    ret: Type,
+}
+
+/// 目前正在檢查的程式碼位置。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Context {
+    /// `--main` 區塊
+    Main,
+    /// `--run` 指令的參數（沒有任何區域變數）
+    Run,
+    /// 第 n 個函數
+    Function(usize),
 }
 
 struct Checker {
     loaded: Vec<String>,
+    sigs: Vec<FnSig>,
+    fn_index: HashMap<String, usize>,
+    context: Context,
     scope: HashMap<String, usize>,
     locals: Vec<Local>,
     errors: Vec<Diagnostic>,
+    warnings: Vec<Diagnostic>,
 }
+
+/// 不能拿來當函數名稱的保留字。
+const RESERVED: &[&str] = &["int", "string", "void", "return", "using"];
 
 impl Checker {
     fn err(&mut self, code: &'static str, msg: impl Into<String>, span: Span) {
@@ -96,6 +148,33 @@ impl Checker {
         }
     }
 
+    /// 進入新的作用域（函數或 `--main`），回傳舊的狀態供之後還原。
+    fn enter(&mut self, context: Context) -> (Context, HashMap<String, usize>, Vec<Local>) {
+        let old = (
+            self.context,
+            std::mem::take(&mut self.scope),
+            std::mem::take(&mut self.locals),
+        );
+        self.context = context;
+        old
+    }
+
+    fn leave(&mut self, old: (Context, HashMap<String, usize>, Vec<Local>)) -> Vec<Local> {
+        self.context = old.0;
+        self.scope = old.1;
+        std::mem::replace(&mut self.locals, old.2)
+    }
+
+    fn declare_local(&mut self, name: &str, ty: Type) -> usize {
+        let id = self.locals.len();
+        self.locals.push(Local {
+            name: name.to_string(),
+            ty,
+        });
+        self.scope.insert(name.to_string(), id);
+        id
+    }
+
     /// 檢查運算式並確保它有值（不是 void）。
     fn value(&mut self, e: &Expr) -> Option<TExpr> {
         let t = self.expr(e)?;
@@ -104,6 +183,96 @@ impl Checker {
             return None;
         }
         Some(t)
+    }
+
+    /// 檢查呼叫參數的數量與型別。
+    fn check_args(
+        &mut self,
+        what: &str,
+        params: &[Param],
+        args: &[Expr],
+        span: Span,
+    ) -> Option<Vec<TExpr>> {
+        if args.len() != params.len() {
+            self.err(
+                "E0205",
+                format!(
+                    "{what} 需要 {} 個參數，但給了 {} 個",
+                    params.len(),
+                    args.len()
+                ),
+                span,
+            );
+            return None;
+        }
+        let mut targs = Vec::new();
+        let mut ok = true;
+        for (arg, param) in args.iter().zip(params) {
+            let Some(t) = self.value(arg) else {
+                ok = false;
+                continue;
+            };
+            match param {
+                Param::Printable => {}
+                Param::Exact(want) if *want == t.ty => {}
+                Param::Exact(want) => {
+                    self.err(
+                        "E0206",
+                        format!("型別不符：預期 {want}，但得到 {}", t.ty),
+                        arg.span,
+                    );
+                    ok = false;
+                }
+            }
+            targs.push(t);
+        }
+        ok.then_some(targs)
+    }
+
+    /// `name(args)`：自訂函數，或不需前綴的函式庫函式（`shell`）。
+    fn fn_call(&mut self, function: &Ident, args: &[Expr], span: Span) -> Option<TExpr> {
+        if let Some(&id) = self.fn_index.get(&function.name) {
+            let params: Vec<Param> = self.sigs[id]
+                .params
+                .iter()
+                .map(|t| Param::Exact(*t))
+                .collect();
+            let ret = self.sigs[id].ret;
+            let what = format!("函數 `{}`", function.name);
+            let targs = self.check_args(&what, &params, args, span)?;
+            return Some(TExpr {
+                kind: TExprKind::FnCall {
+                    func: id,
+                    args: targs,
+                },
+                ty: ret,
+            });
+        }
+        if let Some((lib, sig)) = stdlib::lookup_global(&function.name) {
+            if !self.is_loaded(lib) {
+                self.err(
+                    "E0203",
+                    format!("函式庫 `{lib}` 尚未載入，請加上 `--init using {lib}`"),
+                    function.span,
+                );
+                return None;
+            }
+            let what = format!("`{}`", function.name);
+            let targs = self.check_args(&what, sig.params, args, span)?;
+            return Some(TExpr {
+                kind: TExprKind::Call {
+                    builtin: sig.builtin,
+                    args: targs,
+                },
+                ty: sig.ret,
+            });
+        }
+        self.err(
+            "E0221",
+            format!("未定義的函數 `{}`", function.name),
+            function.span,
+        );
+        None
     }
 
     fn expr(&mut self, e: &Expr) -> Option<TExpr> {
@@ -122,7 +291,12 @@ impl Checker {
                     ty: self.locals[id].ty,
                 }),
                 None => {
-                    self.err("E0207", format!("未定義的變數 `{name}`"), e.span);
+                    let hint = if self.fn_index.contains_key(name) {
+                        format!("（`{name}` 是函數，呼叫時必須加上括號：`{name}()`）")
+                    } else {
+                        String::new()
+                    };
+                    self.err("E0207", format!("未定義的變數 `{name}`{hint}"), e.span);
                     None
                 }
             },
@@ -146,7 +320,7 @@ impl Checker {
                 let (l, r) = (l?, r?);
                 if l.ty != Type::Int || r.ty != Type::Int {
                     let hint = if l.ty == Type::Str && r.ty == Type::Str && *op == BinOp::Add {
-                        "（v0.0.1 尚不支援字串串接）"
+                        "（v0.0.2 尚不支援字串串接）"
                     } else {
                         ""
                     };
@@ -171,6 +345,7 @@ impl Checker {
                     ty: Type::Int,
                 })
             }
+            ExprKind::FnCall { function, args } => self.fn_call(function, args, e.span),
             ExprKind::Call {
                 library,
                 function,
@@ -201,41 +376,9 @@ impl Checker {
                     );
                     return None;
                 };
-                if args.len() != sig.params.len() {
-                    self.err(
-                        "E0205",
-                        format!(
-                            "`{lib}.{}` 需要 {} 個參數，但給了 {} 個",
-                            function.name,
-                            sig.params.len(),
-                            args.len()
-                        ),
-                        e.span,
-                    );
-                    return None;
-                }
-                let mut targs = Vec::new();
-                let mut ok = true;
-                for (arg, param) in args.iter().zip(sig.params) {
-                    let Some(t) = self.value(arg) else {
-                        ok = false;
-                        continue;
-                    };
-                    match param {
-                        Param::Printable => {}
-                        Param::Exact(want) if *want == t.ty => {}
-                        Param::Exact(want) => {
-                            self.err(
-                                "E0206",
-                                format!("型別不符：預期 {want}，但得到 {}", t.ty),
-                                arg.span,
-                            );
-                            ok = false;
-                        }
-                    }
-                    targs.push(t);
-                }
-                ok.then_some(TExpr {
+                let what = format!("`{lib}.{}`", function.name);
+                let targs = self.check_args(&what, sig.params, args, e.span)?;
+                Some(TExpr {
                     kind: TExprKind::Call {
                         builtin: sig.builtin,
                         args: targs,
@@ -261,12 +404,7 @@ impl Checker {
                 }
                 let declared = declared?;
                 // 即使初始值有錯也登記變數，避免後續產生連帶錯誤。
-                let id = self.locals.len();
-                self.locals.push(Local {
-                    name: name.name.clone(),
-                    ty: declared,
-                });
-                self.scope.insert(name.name.clone(), id);
+                let id = self.declare_local(&name.name, declared);
                 let v = v?;
                 if v.ty != declared {
                     self.err(
@@ -305,11 +443,53 @@ impl Checker {
                     value: v,
                 })
             }
+            Stmt::Return { value, span } => {
+                let Context::Function(id) = self.context else {
+                    self.err("E0220", "`return` 只能用在函數內", *span);
+                    return None;
+                };
+                let want = self.sigs[id].ret;
+                let fname = self.sigs[id].name.clone();
+                match value {
+                    None if want == Type::Void => Some(TStmt::Return(None)),
+                    None => {
+                        self.err(
+                            "E0217",
+                            format!("函數 `{fname}` 必須回傳 {want}，`return` 後面缺少回傳值"),
+                            *span,
+                        );
+                        None
+                    }
+                    Some(v) if want == Type::Void => {
+                        self.err(
+                            "E0216",
+                            format!("函數 `{fname}` 沒有宣告回傳型別，不能回傳值（若要回傳請宣告 `-> int` 或 `-> string`）"),
+                            v.span,
+                        );
+                        None
+                    }
+                    Some(v) => {
+                        let t = self.value(v)?;
+                        if t.ty != want {
+                            self.err(
+                                "E0218",
+                                format!(
+                                    "回傳型別不符：函數 `{fname}` 應回傳 {want}，但這裡是 {}",
+                                    t.ty
+                                ),
+                                v.span,
+                            );
+                            return None;
+                        }
+                        Some(TStmt::Return(Some(t)))
+                    }
+                }
+            }
             Stmt::Expr(e) => {
-                if !matches!(e.kind, ExprKind::Call { .. }) {
+                if !matches!(e.kind, ExprKind::Call { .. } | ExprKind::FnCall { .. }) {
                     self.err(
                         "E0212",
-                        "這個運算式沒有任何作用（陳述句必須是宣告、指定或函式呼叫）",
+                        "這個運算式沒有任何作用（陳述句必須是宣告、指定、return 或函數呼叫）",
                         e.span,
                     );
                     return None;
@@ -318,15 +498,167 @@ impl Checker {
             }
         }
     }
+
+    /// 依序檢查陳述句；`return` 之後的陳述句會產生警告並被捨棄。
+    fn stmts(&mut self, body: &[Stmt]) -> (Vec<TStmt>, bool) {
+        let mut out = Vec::new();
+        let mut returned = false;
+        for s in body {
+            if returned {
+                let span = match s {
+                    Stmt::VarDecl { ty, .. } => ty.span,
+                    Stmt::Assign { name, .. } => name.span,
+                    Stmt::Return { span, .. } => *span,
+                    Stmt::Expr(e) => e.span,
+                };
+                self.warnings.push(Diagnostic::warning(
+                    "W0002",
+                    "`return` 之後的程式碼永遠不會執行",
+                    span,
+                ));
+                break;
+            }
+            if matches!(s, Stmt::Return { .. }) {
+                returned = true;
+            }
+            if let Some(t) = self.stmt(s) {
+                out.push(t);
+            }
+        }
+        (out, returned)
+    }
+
+    /// 第一階段：登記函數簽章。
+    fn declare_function(&mut self, f: &FunctionDecl) {
+        let name = &f.name.name;
+        if RESERVED.contains(&name.as_str()) || stdlib::LIBRARIES.contains(&name.as_str()) {
+            self.err(
+                "E0214",
+                format!("`{name}` 是保留字或標準函式庫名稱，不能當作函數名稱"),
+                f.name.span,
+            );
+        } else if self.fn_index.contains_key(name) {
+            self.err("E0213", format!("函數 `{name}` 重複宣告"), f.name.span);
+        }
+        let mut params = Vec::new();
+        let mut seen: Vec<&str> = Vec::new();
+        for p in &f.params {
+            if seen.contains(&p.name.name.as_str()) {
+                self.err(
+                    "E0208",
+                    format!("參數 `{}` 重複宣告", p.name.name),
+                    p.name.span,
+                );
+            }
+            seen.push(&p.name.name);
+            params.push(
+                self.resolve_type(&p.ty.name, p.ty.span)
+                    .unwrap_or(Type::Int),
+            );
+        }
+        let ret = match &f.ret {
+            None => Type::Void,
+            Some(t) => self.resolve_type(&t.name, t.span).unwrap_or(Type::Int),
+        };
+        let id = self.sigs.len();
+        self.sigs.push(FnSig {
+            name: name.clone(),
+            params,
+            ret,
+        });
+        self.fn_index.entry(name.clone()).or_insert(id);
+    }
+
+    /// 第二階段：檢查函數本體。
+    fn define_function(&mut self, id: usize, f: &FunctionDecl) -> TFunction {
+        let old = self.enter(Context::Function(id));
+        for (p, ty) in f.params.iter().zip(self.sigs[id].params.clone()) {
+            if !self.scope.contains_key(&p.name.name) {
+                self.declare_local(&p.name.name, ty);
+            } else {
+                // 重複的參數名稱已回報錯誤；仍保留位置讓參數數量一致。
+                self.locals.push(Local {
+                    name: p.name.name.clone(),
+                    ty,
+                });
+            }
+        }
+        let (body, returned) = self.stmts(&f.body);
+        let ret = self.sigs[id].ret;
+        if ret != Type::Void && !returned {
+            self.err(
+                "E0219",
+                format!(
+                    "函數 `{}` 宣告回傳 {ret}，但沒有 `return` 陳述句",
+                    f.name.name
+                ),
+                f.name.span,
+            );
+        }
+        let locals = self.leave(old);
+        TFunction {
+            name: f.name.name.clone(),
+            params: self.sigs[id].params.clone(),
+            ret,
+            locals,
+            body,
+        }
+    }
+
+    /// `--run <目標>`
+    fn run_directive(&mut self, target: &Expr) -> Option<TStmt> {
+        let old = self.enter(Context::Run);
+        let result = match &target.kind {
+            ExprKind::Var(name) => match self.fn_index.get(name) {
+                Some(&id) if self.sigs[id].params.is_empty() => Some(TStmt::Expr(TExpr {
+                    kind: TExprKind::FnCall {
+                        func: id,
+                        args: Vec::new(),
+                    },
+                    ty: self.sigs[id].ret,
+                })),
+                Some(&id) => {
+                    let n = self.sigs[id].params.len();
+                    self.err(
+                        "E0205",
+                        format!("函數 `{name}` 需要 {n} 個參數，請寫成 `--run {name}(…)`"),
+                        target.span,
+                    );
+                    None
+                }
+                None => {
+                    self.err("E0221", format!("未定義的函數 `{name}`"), target.span);
+                    None
+                }
+            },
+            ExprKind::FnCall { function, args } => {
+                self.fn_call(function, args, target.span)
+                    .map(|call| match call.kind {
+                        TExprKind::Call {
+                            builtin: Builtin::Shell,
+                            mut args,
+                        } => TStmt::RunShell(args.remove(0)),
+                        _ => TStmt::Expr(call),
+                    })
+            }
+            _ => unreachable!("parser 已限制 --run 的目標"),
+        };
+        self.leave(old);
+        result
+    }
 }
 
-/// 對整個程式做型別檢查。
+/// 對整個程式做語意分析與型別檢查。
 pub fn check(program: &Program) -> Result<TypedProgram, Vec<Diagnostic>> {
     let mut c = Checker {
         loaded: Vec::new(),
+        sigs: Vec::new(),
+        fn_index: HashMap::new(),
+        context: Context::Main,
         scope: HashMap::new(),
         locals: Vec::new(),
         errors: Vec::new(),
+        warnings: program.warnings.clone(),
     };
     for init in &program.inits {
         let lib = &init.library;
@@ -343,16 +675,35 @@ pub fn check(program: &Program) -> Result<TypedProgram, Vec<Diagnostic>> {
             c.loaded.push(lib.name.clone());
         }
     }
+
+    for f in &program.functions {
+        c.declare_function(f);
+    }
+    let functions: Vec<TFunction> = program
+        .functions
+        .iter()
+        .enumerate()
+        .map(|(id, f)| c.define_function(id, f))
+        .collect();
+
     let mut body = Vec::new();
-    for s in &program.body {
-        if let Some(t) = c.stmt(s) {
-            body.push(t);
+    for item in &program.entry {
+        match item {
+            EntryItem::Run(r) => body.extend(c.run_directive(&r.target)),
+            EntryItem::Main(_) => {
+                c.context = Context::Main;
+                let (stmts, _) = c.stmts(&program.body);
+                body.extend(stmts);
+            }
         }
     }
+
     if c.errors.is_empty() {
         Ok(TypedProgram {
+            functions,
             locals: c.locals,
             body,
+            warnings: c.warnings,
         })
     } else {
         Err(c.errors)
@@ -464,5 +815,170 @@ mod tests {
     fn collects_multiple_errors() {
         let e = check_src("--run\nint a = x\nint b = y\n--end").unwrap_err();
         assert_eq!(e.len(), 2);
+    }
+
+    // ───────────── v0.0.2：函數 ─────────────
+
+    fn ok(src: &str) -> TypedProgram {
+        check_src(src).unwrap_or_else(|e| panic!("{e:?}"))
+    }
+
+    #[test]
+    fn functions_with_params_and_returns() {
+        let p = ok("--init using io\n--init using string\n\
+            add(int a, int b) -> int {\n  return a + b\n}\n\
+            greet(string who) -> string {\n  return who\n}\n\
+            hello {\n  io.print(greet(\"x\"))\n}\n\
+            --main\n  io.print(add(1, 2))\n--end\n--run hello\n");
+        assert_eq!(p.functions.len(), 3);
+        assert_eq!(p.functions[0].params, vec![Type::Int, Type::Int]);
+        assert_eq!(p.functions[0].ret, Type::Int);
+        assert_eq!(p.functions[1].ret, Type::Str);
+        assert_eq!(p.functions[2].ret, Type::Void);
+        assert_eq!(p.body.len(), 2);
+        assert!(matches!(
+            &p.body[1],
+            TStmt::Expr(TExpr {
+                kind: TExprKind::FnCall { func: 2, .. },
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn forward_reference_and_recursion() {
+        ok("calculate(int x) -> int {\n  return multiply(x, 2)\n}\n\
+            multiply(int a, int b) -> int {\n  return a * b\n}\n\
+            forever(int n) -> int {\n  return forever(n + 1)\n}\n\
+            --run calculate(1)\n");
+    }
+
+    #[test]
+    fn scopes_are_isolated() {
+        // 函數看不到 --main 的變數
+        assert_eq!(
+            first_error("f {\n  int y = x\n}\n--main\n  int x = 1\n  f()\n--end\n"),
+            ("E0207", 2, 11)
+        );
+        // --main 看不到函數的區域變數與參數
+        assert_eq!(
+            first_error("f(int a) {\n  int b = a\n}\n--main\n  f(1)\n  int c = b\n--end\n"),
+            ("E0207", 6, 11)
+        );
+        // 不同函數可以使用同名的區域變數
+        ok(
+            "f(int a) -> int {\n  int t = a\n  return t\n}\ng(int a) -> int {\n  int t = a * 2\n  return t\n}\n--run g(f(1))\n",
+        );
+        // --run 的參數看不到 --main 的變數
+        assert_eq!(
+            first_error("f(int a) {\n}\n--main\n  int x = 1\n--end\n--run f(x)\n"),
+            ("E0207", 6, 9)
+        );
+    }
+
+    #[test]
+    fn call_errors() {
+        let add = "add(int a, int b) -> int {\n  return a + b\n}\n";
+        assert_eq!(
+            first_error(&format!("{add}--run add(1)\n")),
+            ("E0205", 4, 7)
+        );
+        assert_eq!(first_error(&format!("{add}--run add\n")), ("E0205", 4, 7));
+        assert_eq!(
+            first_error(&format!("{add}--run add(1, \"x\")\n")),
+            ("E0206", 4, 14)
+        );
+        assert_eq!(first_error("--run nope\n"), ("E0221", 1, 7));
+        assert_eq!(first_error("--main\n  nope(1)\n--end\n"), ("E0221", 2, 3));
+        // 沒有括號就不是呼叫
+        let e = check_src("f -> int {\n  return 1\n}\n--main\n  int a = f\n--end\n").unwrap_err();
+        assert_eq!(e[0].code, "E0207");
+        assert!(e[0].message.contains("f()"), "{}", e[0].message);
+    }
+
+    #[test]
+    fn return_errors() {
+        assert_eq!(
+            first_error("f -> int {\n  return \"x\"\n}\n--run f\n"),
+            ("E0218", 2, 10)
+        );
+        assert_eq!(
+            first_error("f {\n  return 1\n}\n--run f\n"),
+            ("E0216", 2, 10)
+        );
+        assert_eq!(
+            first_error("f -> int {\n  return\n}\n--run f\n"),
+            ("E0217", 2, 3)
+        );
+        assert_eq!(first_error("f -> int {\n}\n--run f\n"), ("E0219", 1, 1));
+        assert_eq!(first_error("--main\n  return\n--end\n"), ("E0220", 2, 3));
+        // 回傳值為 void 的函數不能當值
+        assert_eq!(
+            first_error("f {\n}\n--main\n  int a = f()\n--end\n"),
+            ("E0210", 4, 11)
+        );
+    }
+
+    #[test]
+    fn declaration_errors() {
+        assert_eq!(first_error("f {\n}\nf {\n}\n--run f\n"), ("E0213", 3, 1));
+        assert_eq!(first_error("shell {\n}\n--run shell\n"), ("E0214", 1, 1));
+        assert_eq!(first_error("io {\n}\n--run io\n"), ("E0214", 1, 1));
+        assert_eq!(
+            first_error("f(int a, int a) {\n}\n--run f(1, 2)\n"),
+            ("E0208", 1, 14)
+        );
+        assert_eq!(
+            first_error("f(float a) {\n}\n--run f(1)\n"),
+            ("E0209", 1, 3)
+        );
+        assert_eq!(
+            first_error("f(string s) {\n}\n--run f(\"x\")\n"),
+            ("E0203", 1, 3)
+        );
+    }
+
+    #[test]
+    fn unreachable_code_warns() {
+        let p = ok("--init using io\nf -> int {\n  return 1\n  io.print(2)\n}\n--run f\n");
+        assert_eq!(p.warnings.len(), 1);
+        assert_eq!((p.warnings[0].code, p.warnings[0].span.line), ("W0002", 4));
+        assert!(p.functions[0].body.len() == 1);
+    }
+
+    #[test]
+    fn shell_run_and_call() {
+        let p = ok(
+            "--init using shell\n--run shell(\"echo 5\")\n--main\n  int code = shell(\"exit 3\")\n--end\n",
+        );
+        assert!(matches!(
+            &p.body[0],
+            TStmt::RunShell(TExpr { ty: Type::Str, .. })
+        ));
+        assert!(matches!(
+            &p.body[1],
+            TStmt::Let {
+                value: TExpr {
+                    kind: TExprKind::Call {
+                        builtin: Builtin::Shell,
+                        ..
+                    },
+                    ..
+                },
+                ..
+            }
+        ));
+        assert_eq!(first_error("--run shell(\"echo\")\n"), ("E0203", 1, 7));
+        assert_eq!(
+            first_error("--init using shell\n--run shell(5)\n"),
+            ("E0206", 2, 13)
+        );
+    }
+
+    #[test]
+    fn main_function_is_not_special() {
+        // 名為 main 的函數不會自動執行
+        let p = ok("--init using io\nmain {\n  io.print(1)\n}\n--main\n--end\n");
+        assert!(p.body.is_empty());
     }
 }

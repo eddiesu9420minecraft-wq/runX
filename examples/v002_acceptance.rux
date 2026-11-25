@@ -1,0 +1,23 @@
+--init using io
+--init using string
+--init using shell
+
+main {
+    io.print(6)
+}
+
+add(int a, int b) -> int {
+    return a + b
+}
+
+--run main
+--run shell("echo 5")
+
+--main
+    int a = 100
+    int b = 200
+
+    io.print(a + b * 2)
+    io.print(add(100, 200))
+    io.print("Hello, runX v0.0.2!")
+--end

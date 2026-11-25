@@ -4,7 +4,7 @@
 use crate::types::Type;
 
 /// 可以用 `--init using <名稱>` 載入的函式庫。
-pub const LIBRARIES: &[&str] = &["io", "string"];
+pub const LIBRARIES: &[&str] = &["io", "string", "shell"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Builtin {
@@ -14,6 +14,8 @@ pub enum Builtin {
     IoWrite,
     /// `string.len(s)`：字串的位元組長度（UTF-8）。
     StringLen,
+    /// `shell(cmd)`：在執行期以系統命令處理器執行指令，等待結束並回傳結束碼。
+    Shell,
 }
 
 /// 參數規格。
@@ -57,6 +59,23 @@ pub fn functions_of(library: &str) -> &'static [&'static str] {
     match library {
         "io" => &["print", "write"],
         "string" => &["len"],
+        "shell" => &["shell"],
         _ => &[],
+    }
+}
+
+/// 不需要 `<函式庫>.` 前綴、直接以名稱呼叫的函式庫函式（例如 `shell("…")`）。
+/// 回傳 (所屬函式庫, 簽章)。
+pub fn lookup_global(function: &str) -> Option<(&'static str, Signature)> {
+    match function {
+        "shell" => Some((
+            "shell",
+            Signature {
+                builtin: Builtin::Shell,
+                params: &[Param::Exact(Type::Str)],
+                ret: Type::Int,
+            },
+        )),
+        _ => None,
     }
 }

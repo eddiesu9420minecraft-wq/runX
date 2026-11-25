@@ -1,0 +1,7 @@
+--init using io
+--init using shell
+--main
+    io.print(shell("runx_no_such_command_xyz 2>/dev/null"))
+    io.print(shell("kill -9 $$"))
+    io.print(shell("exit 300"))
+--end

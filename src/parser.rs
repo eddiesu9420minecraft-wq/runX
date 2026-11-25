@@ -1,14 +1,21 @@
 //! 語法分析：Token → AST（遞迴下降）。
 //!
-//! 文法（v0.0.1）：
+//! 文法（v0.0.2）：
 //! ```text
-//! program   := NL* init* NL* "--run" NL stmt* "--end" NL* EOF
+//! program   := NL* init* item*
 //! init      := "--init" "using" IDENT NL+
-//! stmt      := (IDENT IDENT "=" expr | IDENT "=" expr | expr) NL
+//! item      := function | run | main
+//! function  := IDENT ("(" params? ")")? ("->" IDENT)? "{" NL* stmt* "}" NL+
+//! params    := IDENT IDENT ("," IDENT IDENT)*
+//! run       := "--run" (IDENT | IDENT "(" args? ")") NL+
+//! main      := "--main" NL stmt* "--end" NL+
+//!            | "--run" NL stmt* "--end" NL+          （v0.0.1 舊語法，已淘汰）
+//! stmt      := (IDENT IDENT "=" expr | IDENT "=" expr | "return" expr? | expr) NL
 //! expr      := term (("+" | "-") term)*
 //! term      := unary (("*" | "/") unary)*
 //! unary     := "-" unary | primary
-//! primary   := INT | STRING | IDENT | IDENT "." IDENT "(" args? ")" | "(" expr ")"
+//! primary   := INT | STRING | IDENT | IDENT "(" args? ")"
+//!            | IDENT "." IDENT "(" args? ")" | "(" expr ")"
 //! ```
 
 use crate::ast::*;
@@ -19,9 +26,17 @@ struct Parser {
     tokens: Vec<Token>,
     pos: usize,
     errors: Vec<Diagnostic>,
+    warnings: Vec<Diagnostic>,
 }
 
 type PResult<T> = Result<T, Diagnostic>;
+
+/// 區塊的結尾符號：`--end`（--main）或 `}`（函數）。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Closer {
+    End,
+    Brace,
+}
 
 impl Parser {
     fn peek(&self) -> &TokenKind {
@@ -77,14 +92,60 @@ impl Parser {
         }
     }
 
-    /// 錯誤復原：跳到下一行開頭。
+    /// 錯誤復原：跳到下一行開頭（或區塊結尾）。
     fn recover_line(&mut self) {
         while !matches!(
             self.peek(),
-            TokenKind::Newline | TokenKind::Eof | TokenKind::End
+            TokenKind::Newline | TokenKind::Eof | TokenKind::End | TokenKind::RBrace
         ) {
             self.bump();
         }
+    }
+
+    /// 頂層錯誤復原：跳到下一個看起來像頂層項目的行。
+    fn recover_item(&mut self) {
+        loop {
+            self.recover_line();
+            match self.peek() {
+                TokenKind::Eof => return,
+                TokenKind::End | TokenKind::RBrace => {
+                    self.bump();
+                }
+                _ => {
+                    self.skip_newlines();
+                    if matches!(
+                        self.peek(),
+                        TokenKind::Init | TokenKind::Run | TokenKind::Main | TokenKind::Eof
+                    ) {
+                        return;
+                    }
+                    // 函數宣告：IDENT 後面接 `(`、`->` 或 `{`
+                    if matches!(self.peek(), TokenKind::Ident(_))
+                        && matches!(
+                            self.peek_at(1),
+                            TokenKind::LParen | TokenKind::Arrow | TokenKind::LBrace
+                        )
+                        && self.looks_like_function()
+                    {
+                        return;
+                    }
+                    self.bump();
+                }
+            }
+        }
+    }
+
+    /// 目前這一行是否以 `{` 結尾（用來分辨函數宣告與一般呼叫）。
+    fn looks_like_function(&self) -> bool {
+        let mut i = self.pos;
+        while i < self.tokens.len() {
+            match self.tokens[i].kind {
+                TokenKind::LBrace => return true,
+                TokenKind::Newline | TokenKind::Eof => return false,
+                _ => i += 1,
+            }
+        }
+        false
     }
 
     fn end_of_line(&mut self) -> PResult<()> {
@@ -99,70 +160,177 @@ impl Parser {
     }
 
     fn program(&mut self) -> Program {
-        let mut inits = Vec::new();
-        self.skip_newlines();
-        while *self.peek() == TokenKind::Init {
-            match self.init() {
-                Ok(i) => inits.push(i),
-                Err(e) => {
-                    self.errors.push(e);
-                    self.recover_line();
+        let mut program = Program {
+            inits: Vec::new(),
+            functions: Vec::new(),
+            entry: Vec::new(),
+            body: Vec::new(),
+            warnings: Vec::new(),
+        };
+        let mut main_span: Option<Span> = None;
+        let mut seen_item = false;
+
+        loop {
+            self.skip_newlines();
+            let start = self.span();
+            match self.peek().clone() {
+                TokenKind::Eof => break,
+                TokenKind::Init => {
+                    if seen_item {
+                        self.errors.push(Diagnostic::new(
+                            "E0105",
+                            "`--init` 必須寫在所有函數、`--run` 與 `--main` 之前",
+                            start,
+                        ));
+                    }
+                    match self.init() {
+                        Ok(i) => program.inits.push(i),
+                        Err(e) => {
+                            self.errors.push(e);
+                            self.recover_item();
+                        }
+                    }
+                }
+                TokenKind::Main => {
+                    seen_item = true;
+                    self.bump();
+                    self.main_block(&mut program, &mut main_span, start, false);
+                }
+                TokenKind::Run => {
+                    seen_item = true;
+                    self.bump();
+                    if matches!(self.peek(), TokenKind::Newline | TokenKind::Eof) {
+                        // v0.0.1 的多行 `--run` … `--end`
+                        self.warnings.push(Diagnostic::warning(
+                            "W0001",
+                            "`--run` … `--end` 多行區塊已淘汰，請改用 `--main` … `--end`",
+                            start,
+                        ));
+                        self.main_block(&mut program, &mut main_span, start, true);
+                    } else {
+                        match self.run_directive(start) {
+                            Ok(r) => program.entry.push(EntryItem::Run(r)),
+                            Err(e) => {
+                                self.errors.push(e);
+                                self.recover_item();
+                            }
+                        }
+                    }
+                }
+                TokenKind::Ident(_) if self.looks_like_function() => {
+                    seen_item = true;
+                    match self.function() {
+                        Ok(f) => program.functions.push(f),
+                        Err(e) => {
+                            self.errors.push(e);
+                            self.recover_item();
+                        }
+                    }
+                }
+                TokenKind::End => {
+                    self.errors.push(Diagnostic::new(
+                        "E0101",
+                        "多出來的 `--end`（前面沒有 `--main`）",
+                        start,
+                    ));
+                    self.bump();
+                }
+                _ => {
+                    self.errors.push(Diagnostic::new(
+                        "E0104",
+                        "陳述句必須寫在 `--main` 區塊或函數內（頂層只能放 `--init`、`--run`、`--main` 與函數宣告）",
+                        start,
+                    ));
+                    self.recover_item();
                 }
             }
-            self.skip_newlines();
         }
 
-        let mut body = Vec::new();
-        if *self.peek() != TokenKind::Run {
-            let msg = if *self.peek() == TokenKind::Eof {
-                "缺少 `--run` 程式區塊".to_string()
-            } else {
-                format!(
-                    "預期 `--init` 或 `--run`，但遇到 {}",
-                    self.peek().describe()
-                )
-            };
-            self.errors.push(Diagnostic::new("E0102", msg, self.span()));
-            return Program { inits, body };
+        if program.entry.is_empty() && self.errors.is_empty() {
+            self.errors.push(Diagnostic::new(
+                "E0102",
+                "程式沒有任何執行指令：請加上 `--main` … `--end` 區塊或 `--run <函數>`",
+                self.span(),
+            ));
         }
-        let run_span = self.bump().span;
+        program.warnings = std::mem::take(&mut self.warnings);
+        program
+    }
+
+    /// 解析 `--main`（或舊版 `--run`）之後到 `--end` 的區塊。
+    fn main_block(
+        &mut self,
+        program: &mut Program,
+        main_span: &mut Option<Span>,
+        start: Span,
+        legacy: bool,
+    ) {
+        if let Some(first) = *main_span {
+            self.errors.push(Diagnostic::new(
+                "E0106",
+                format!(
+                    "每份程式最多只能有一個 `--main` 區塊（第一個在第 {} 行）",
+                    first.line
+                ),
+                start,
+            ));
+        }
         if let Err(e) = self.end_of_line() {
             self.errors.push(e);
             self.recover_line();
         }
+        let body = self.block(Closer::End, start, legacy);
+        if main_span.is_none() {
+            *main_span = Some(start);
+            program.body = body;
+            program.entry.push(EntryItem::Main(start));
+        }
+    }
 
+    /// 解析陳述句直到 `--end` 或 `}`（會吃掉結尾符號）。
+    fn block(&mut self, closer: Closer, start: Span, legacy: bool) -> Vec<Stmt> {
+        let mut body = Vec::new();
         loop {
             self.skip_newlines();
             match self.peek() {
-                TokenKind::End => {
+                TokenKind::End if closer == Closer::End => {
                     self.bump();
-                    break;
+                    return body;
+                }
+                TokenKind::RBrace if closer == Closer::Brace => {
+                    self.bump();
+                    return body;
                 }
                 TokenKind::Eof => {
-                    self.errors.push(Diagnostic::new(
-                        "E0103",
-                        "`--run` 區塊缺少結尾的 `--end`",
-                        run_span,
-                    ));
-                    return Program { inits, body };
+                    let (code, msg) = match (closer, legacy) {
+                        (Closer::End, true) => ("E0103", "`--run` 區塊缺少結尾的 `--end`"),
+                        (Closer::End, false) => ("E0103", "`--main` 區塊缺少結尾的 `--end`"),
+                        (Closer::Brace, _) => ("E0109", "函數缺少結尾的 `}`"),
+                    };
+                    self.errors.push(Diagnostic::new(code, msg, start));
+                    return body;
                 }
                 TokenKind::Init => {
                     self.errors.push(Diagnostic::new(
                         "E0105",
-                        "`--init` 必須寫在 `--run` 之前",
+                        "`--init` 必須寫在所有函數、`--run` 與 `--main` 之前",
                         self.span(),
                     ));
                     self.bump();
                     self.recover_line();
                 }
-                TokenKind::Run => {
+                TokenKind::Run | TokenKind::Main => {
                     self.errors.push(Diagnostic::new(
                         "E0101",
-                        "`--run` 區塊不能巢狀",
+                        format!("{} 不能寫在區塊內", self.peek().describe()),
                         self.span(),
                     ));
                     self.bump();
                     self.recover_line();
+                }
+                TokenKind::End | TokenKind::RBrace => {
+                    self.errors.push(self.unexpected("陳述句"));
+                    self.bump();
                 }
                 _ => match self.stmt() {
                     Ok(s) => body.push(s),
@@ -173,16 +341,6 @@ impl Parser {
                 },
             }
         }
-
-        self.skip_newlines();
-        if *self.peek() != TokenKind::Eof {
-            self.errors.push(Diagnostic::new(
-                "E0104",
-                "`--end` 之後不能再有程式碼",
-                self.span(),
-            ));
-        }
-        Program { inits, body }
     }
 
     fn init(&mut self) -> PResult<InitDirective> {
@@ -194,8 +352,75 @@ impl Parser {
         Ok(InitDirective { library, span })
     }
 
+    /// `--run <函數>`、`--run <函數>(<參數>)`、`--run shell(<指令>)`
+    fn run_directive(&mut self, start: Span) -> PResult<RunDirective> {
+        let target = self.expr()?;
+        if !matches!(target.kind, ExprKind::Var(_) | ExprKind::FnCall { .. }) {
+            return Err(Diagnostic::new(
+                "E0108",
+                "`--run` 只能執行函數（例如 `--run main`、`--run add(1, 2)`）或 Shell 指令（`--run shell(\"…\")`）；多行程式請使用 `--main` … `--end`",
+                target.span,
+            ));
+        }
+        let span = start.to(target.span);
+        self.end_of_line()?;
+        Ok(RunDirective { target, span })
+    }
+
+    fn function(&mut self) -> PResult<FunctionDecl> {
+        let name = self.ident("函數名稱")?;
+        let mut params = Vec::new();
+        if *self.peek() == TokenKind::LParen {
+            self.bump();
+            if *self.peek() != TokenKind::RParen {
+                loop {
+                    let ty = self.ident("參數型別")?;
+                    let pname = self.ident("參數名稱")?;
+                    params.push(Param { ty, name: pname });
+                    if *self.peek() == TokenKind::Comma {
+                        self.bump();
+                    } else {
+                        break;
+                    }
+                }
+            }
+            self.expect(TokenKind::RParen, "`)` 或 `,`")?;
+        }
+        let ret = if *self.peek() == TokenKind::Arrow {
+            self.bump();
+            Some(self.ident("回傳型別")?)
+        } else {
+            None
+        };
+        self.expect(TokenKind::LBrace, "`{`")?;
+        let body = self.block(Closer::Brace, name.span, false);
+        let span = name.span;
+        if !matches!(self.peek(), TokenKind::Eof) {
+            self.end_of_line()?;
+        }
+        Ok(FunctionDecl {
+            name,
+            params,
+            ret,
+            body,
+            span,
+        })
+    }
+
     fn stmt(&mut self) -> PResult<Stmt> {
         let stmt = match (self.peek(), self.peek_at(1)) {
+            (TokenKind::Return, _) => {
+                let span = self.bump().span;
+                let value = if matches!(
+                    self.peek(),
+                    TokenKind::Newline | TokenKind::Eof | TokenKind::RBrace | TokenKind::End
+                ) {
+                    None
+                } else {
+                    Some(self.expr()?)
+                };
+                Stmt::Return { value, span }
+            }
             (TokenKind::Ident(_), TokenKind::Ident(_)) => {
                 let ty = self.ident("型別")?;
                 let name = self.ident("變數名稱")?;
@@ -211,7 +436,7 @@ impl Parser {
             }
             _ => Stmt::Expr(self.expr()?),
         };
-        if *self.peek() != TokenKind::End {
+        if !matches!(self.peek(), TokenKind::End | TokenKind::RBrace) {
             self.end_of_line()?;
         }
         Ok(stmt)
@@ -258,6 +483,23 @@ impl Parser {
         self.primary()
     }
 
+    fn args(&mut self) -> PResult<(Vec<Expr>, Token)> {
+        self.expect(TokenKind::LParen, "`(`")?;
+        let mut args = Vec::new();
+        if *self.peek() != TokenKind::RParen {
+            loop {
+                args.push(self.expr()?);
+                if *self.peek() == TokenKind::Comma {
+                    self.bump();
+                } else {
+                    break;
+                }
+            }
+        }
+        let close = self.expect(TokenKind::RParen, "`)` 或 `,`")?;
+        Ok((args, close))
+    }
+
     fn primary(&mut self) -> PResult<Expr> {
         let span = self.span();
         match self.peek().clone() {
@@ -277,36 +519,34 @@ impl Parser {
             }
             TokenKind::Ident(name) => {
                 self.bump();
-                if *self.peek() != TokenKind::Dot {
-                    return Ok(Expr {
+                match self.peek() {
+                    TokenKind::Dot => {
+                        self.bump();
+                        let library = Ident { name, span };
+                        let function = self.ident("函式名稱")?;
+                        let (args, close) = self.args()?;
+                        Ok(Expr {
+                            kind: ExprKind::Call {
+                                library,
+                                function,
+                                args,
+                            },
+                            span: span.to(close.span),
+                        })
+                    }
+                    TokenKind::LParen => {
+                        let function = Ident { name, span };
+                        let (args, close) = self.args()?;
+                        Ok(Expr {
+                            kind: ExprKind::FnCall { function, args },
+                            span: span.to(close.span),
+                        })
+                    }
+                    _ => Ok(Expr {
                         kind: ExprKind::Var(name),
                         span,
-                    });
+                    }),
                 }
-                self.bump();
-                let library = Ident { name, span };
-                let function = self.ident("函式名稱")?;
-                self.expect(TokenKind::LParen, "`(`")?;
-                let mut args = Vec::new();
-                if *self.peek() != TokenKind::RParen {
-                    loop {
-                        args.push(self.expr()?);
-                        if *self.peek() == TokenKind::Comma {
-                            self.bump();
-                        } else {
-                            break;
-                        }
-                    }
-                }
-                let close = self.expect(TokenKind::RParen, "`)` 或 `,`")?;
-                Ok(Expr {
-                    kind: ExprKind::Call {
-                        library,
-                        function,
-                        args,
-                    },
-                    span: span.to(close.span),
-                })
             }
             TokenKind::LParen => {
                 self.bump();
@@ -334,12 +574,13 @@ fn binary(op: BinOp, lhs: Expr, rhs: Expr) -> Expr {
     }
 }
 
-/// 解析 Token 序列；有錯誤時回傳全部錯誤。
+/// 解析 Token 序列；有錯誤時回傳全部錯誤（警告保存在 `Program::warnings`）。
 pub fn parse(tokens: Vec<Token>) -> Result<Program, Vec<Diagnostic>> {
     let mut p = Parser {
         tokens,
         pos: 0,
         errors: Vec::new(),
+        warnings: Vec::new(),
     };
     let program = p.program();
     if p.errors.is_empty() {
@@ -446,5 +687,88 @@ mod tests {
         assert_eq!(e.len(), 2);
         assert_eq!((e[0].span.line, e[0].span.col), (2, 11));
         assert_eq!((e[1].span.line, e[1].span.col), (3, 15));
+    }
+
+    // ───────────── v0.0.2 ─────────────
+
+    #[test]
+    fn functions_and_run_forms() {
+        let p = parse_src(
+            "--init using io\n\nmain {\n    io.print(6)\n}\n\nadd(int a, int b) -> int {\n    return a + b\n}\n\nshow() {\n}\n\n--run main\n--run add(1, 2)\n--run shell(\"echo 5\")\n--main\n    io.print(add(1, 2))\n--end\n",
+        )
+        .unwrap();
+        assert_eq!(p.functions.len(), 3);
+        let add = &p.functions[1];
+        assert_eq!(add.name.name, "add");
+        assert_eq!(add.params.len(), 2);
+        assert_eq!(add.params[1].name.name, "b");
+        assert_eq!(add.ret.as_ref().unwrap().name, "int");
+        assert!(matches!(&add.body[0], Stmt::Return { value: Some(_), .. }));
+        assert!(p.functions[0].params.is_empty() && p.functions[0].ret.is_none());
+        assert!(p.functions[2].body.is_empty());
+        assert_eq!(p.entry.len(), 4);
+        assert!(
+            matches!(&p.entry[0], EntryItem::Run(r) if matches!(&r.target.kind, ExprKind::Var(n) if n == "main"))
+        );
+        assert!(
+            matches!(&p.entry[2], EntryItem::Run(r) if matches!(&r.target.kind, ExprKind::FnCall { function, .. } if function.name == "shell"))
+        );
+        assert!(matches!(p.entry[3], EntryItem::Main(_)));
+        assert!(p.warnings.is_empty());
+        assert!(
+            matches!(&p.body[0], Stmt::Expr(Expr { kind: ExprKind::Call { args, .. }, .. })
+            if matches!(args[0].kind, ExprKind::FnCall { .. }))
+        );
+    }
+
+    #[test]
+    fn legacy_run_block_warns() {
+        let p = parse_src("--run\n--end\n").unwrap();
+        assert_eq!(p.warnings.len(), 1);
+        assert_eq!(p.warnings[0].code, "W0001");
+        assert!(!p.warnings[0].is_error());
+        assert!(matches!(p.entry[0], EntryItem::Main(_)));
+    }
+
+    #[test]
+    fn only_run_directives_without_main() {
+        let p = parse_src("main {\n}\n--run main\n").unwrap();
+        assert!(p.body.is_empty());
+        assert_eq!(p.entry.len(), 1);
+    }
+
+    #[test]
+    fn at_most_one_main_block() {
+        let e = parse_src("--main\n--end\n--main\n--end\n").unwrap_err();
+        assert_eq!((e[0].code, e[0].span.line), ("E0106", 3));
+        let e = parse_src("--run\n--end\n--main\n--end\n").unwrap_err();
+        assert_eq!(e[0].code, "E0106");
+    }
+
+    #[test]
+    fn run_directive_must_be_function() {
+        let e = parse_src("--init using io\n--run io.print(1)\n").unwrap_err();
+        assert_eq!((e[0].code, e[0].span.col), ("E0108", 7));
+        let e = parse_src("--run 1 + 2\n").unwrap_err();
+        assert_eq!(e[0].code, "E0108");
+    }
+
+    #[test]
+    fn function_errors() {
+        let e = parse_src("f(int a {\n}\n--run f(1)\n").unwrap_err();
+        assert_eq!(e[0].code, "E0101");
+        let e = parse_src("--run f\nf {\n  return 1\n").unwrap_err();
+        assert_eq!(e[0].code, "E0109");
+        let e = parse_src("--main\n  return\n--end\n--init using io\n").unwrap_err();
+        assert_eq!((e[0].code, e[0].span.line), ("E0105", 4));
+        let e = parse_src("--main\n--end\n--end\n").unwrap_err();
+        assert_eq!(e[0].code, "E0101");
+    }
+
+    #[test]
+    fn missing_main_end() {
+        let e = parse_src("--main\nio.print(1)\n").unwrap_err();
+        assert_eq!(e[0].code, "E0103");
+        assert!(e[0].message.contains("--main"));
     }
 }

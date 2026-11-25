@@ -88,7 +88,7 @@ fn version_flag() {
     assert!(out.status.success());
     assert_eq!(
         String::from_utf8_lossy(&out.stdout).trim(),
-        "runxc 0.0.1 (runX v0.0.1, backend: Cranelift)"
+        "runxc 0.0.2 (runX v0.0.2, backend: Cranelift)"
     );
     assert!(runxc(&["-V"]).status.success());
 }

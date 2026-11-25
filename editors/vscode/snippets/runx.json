@@ -1,0 +1,37 @@
+{
+  "主要程式區塊": {
+    "prefix": "--main",
+    "body": ["--main", "\t$0", "--end"],
+    "description": "--main … --end 主要程式區塊（每份程式最多一個）"
+  },
+  "載入函式庫": {
+    "prefix": "--init",
+    "body": ["--init using ${1|io,string,shell|}"],
+    "description": "--init using <函式庫>"
+  },
+  "執行函數": {
+    "prefix": "--run",
+    "body": ["--run ${1:main}"],
+    "description": "--run <函數>：依原始碼順序執行指定函數"
+  },
+  "執行 Shell 指令": {
+    "prefix": "--run shell",
+    "body": ["--run shell(\"${1:echo Hello}\")"],
+    "description": "--run shell(\"…\")：在原生程式執行時執行 Shell 指令（需要 --init using shell）"
+  },
+  "函數": {
+    "prefix": "func",
+    "body": ["${1:name}(${2:int a}) {", "\t$0", "}"],
+    "description": "沒有回傳值的函數"
+  },
+  "有回傳值的函數": {
+    "prefix": "funcr",
+    "body": ["${1:name}(${2:int a}) -> ${3|int,string|} {", "\t$0", "\treturn ${4:a}", "}"],
+    "description": "有回傳值的函數"
+  },
+  "新程式": {
+    "prefix": "runx",
+    "body": ["--init using io", "", "--main", "\tio.print(\"${1:Hello, runX!}\")", "--end", ""],
+    "description": "最小的 runX 程式"
+  }
+}

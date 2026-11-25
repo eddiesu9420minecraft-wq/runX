@@ -1,0 +1,6 @@
+--init using io
+--init using shell
+--main
+    io.print("before")
+--end
+--run shell("exit 7")

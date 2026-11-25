@@ -2,7 +2,7 @@
 --init using string
 --init using io
 
---run
+--main
     int a = 7
     int b = 3
     io.write("a + b = ")

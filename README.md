@@ -1,24 +1,44 @@
 # runX
 
-runX 是一門從零打造的原創程式語言，原始碼副檔名為 `.rux`。
-編譯器 **runxc** 以 Rust 撰寫，採用 **AOT（預先編譯）** 方式，透過 [Cranelift](https://cranelift.dev/) 直接產生 x86_64 與 ARM64 的原生機器碼，再連結成原生執行檔。
+**runX — Write simply. Run natively.**
 
-> 目前版本：**v0.0.1**（早期版本，語法除了 `--init` 與 `using` 之外都可能調整）
+runX 是一門從零打造的原創程式語言，原始碼副檔名為 `.rux`。
+編譯器 **runxc** 以 Rust 撰寫，採用 **AOT（預先編譯）**：透過 [Cranelift](https://cranelift.dev/) 直接產生 x86_64 與 ARM64 的原生機器碼，連結成不依賴 C 執行期的極小原生執行檔。
+
+> 目前版本：**v0.0.2**（早期版本；除了 `--init` 與 `using` 之外，語法仍可能調整）
 
 ```rux
---init using string
 --init using io
+--init using string
+--init using shell
 
---run
-    string message = "Hello, runX!"
-    io.print(message)
+main {
+    io.print(6)
+}
+
+add(int a, int b) -> int {
+    return a + b
+}
+
+--run main
+--run shell("echo 5")
+
+--main
+    int a = 100
+    int b = 200
+
+    io.print(a + b * 2)
+    io.print(add(100, 200))
+    io.print("Hello, runX v0.0.2!")
 --end
 ```
 
-```powershell
-runxc main.rux -o main.exe
-.\main.exe
-# Hello, runX!
+```text
+6
+5
+500
+300
+Hello, runX v0.0.2!
 ```
 
 ---
@@ -26,22 +46,25 @@ runxc main.rux -o main.exe
 ## 目錄
 
 - [安裝與建置](#安裝與建置)
-- [使用方式](#使用方式)
-- [語法（v0.0.1）](#語法v001)
-- [標準函式庫](#標準函式庫)
-- [編譯錯誤](#編譯錯誤)
+- [快速開始](#快速開始)
+- [語法概覽](#語法概覽)
+- [Shell 與安全性](#shell-與安全性)
+- [runx.toml 專案設定](#runxtoml-專案設定)
+- [CLI](#cli)
+- [VS Code 擴充套件](#vs-code-擴充套件)
 - [編譯器架構](#編譯器架構)
-- [後端評估：LLVM 與 Cranelift](#後端評估llvm-與-cranelift)
 - [平台支援與驗證狀態](#平台支援與驗證狀態)
+- [效能與執行檔體積](#效能與執行檔體積)
 - [測試](#測試)
-- [已知限制](#已知限制)
+- [防毒軟體相容性](#防毒軟體相容性)
+- [尚未完成的功能與限制](#尚未完成的功能與限制)
 - [授權](#授權)
+
+文件：[語言規格](docs/language-spec.md) · [編譯器架構](docs/architecture.md) · [變更紀錄](CHANGELOG.md)
 
 ---
 
 ## 安裝與建置
-
-需求：
 
 | 工具 | 用途 |
 | --- | --- |
@@ -56,265 +79,297 @@ cargo build --release
 .\target\release\runxc.exe --version
 ```
 
-## 使用方式
+## 快速開始
 
-```text
-runxc <輸入檔.rux> [選項]
-
-選項：
-    -o, --output <路徑>    輸出檔案路徑（預設：與輸入檔同名）
-        --target <目標>    編譯目標（預設：目前平台）
-        --emit <種類>      輸出種類：exe（預設）、obj（目的檔）、ir（runX IR）
-        --linker <程式>    指定連結器（link.exe、lld-link、ld.lld、rust-lld、cc …）
-    -h, --help             顯示此說明
-    -V, --version          顯示版本
-```
-
-支援的目標：`x86_64-windows`、`aarch64-windows`、`x86_64-linux`、`aarch64-linux`、`x86_64-macos`、`aarch64-macos`
-（也接受 `arm64-linux`、`aarch64-unknown-linux-gnu` 等寫法）。
-
-範例：
+### 專案模式
 
 ```powershell
-# 編譯成目前平台的執行檔
-runxc examples\hello.rux -o hello.exe
-
-# 交叉編譯成 ARM64 Linux 靜態執行檔（使用 rust-lld）
-runxc examples\hello.rux --target aarch64-linux -o hello-arm64
-
-# 只產生目的檔
-runxc examples\hello.rux --target aarch64-macos --emit obj -o hello.o
-
-# 查看與架構無關的 runX IR
-runxc examples\arith.rux --emit ir
+runxc new HelloWorld
+cd HelloWorld
+runxc run
 ```
 
-結束碼：`0` 成功、`1` 編譯或連結失敗、`2` 命令列參數錯誤。
+`runxc new` 產生：
 
-## 語法（v0.0.1）
+```text
+HelloWorld/
+├── main.rux
+└── runx.toml
+```
 
-一個 runX 程式由兩部分組成：
+### 單檔模式（與 v0.0.1 相同，不會自動執行）
 
-1. **初始化指令** `--init using <函式庫>`：載入函式庫，每行一個，必須寫在 `--run` 之前。
-2. **程式區塊** `--run` … `--end`：依序執行的陳述句，每行一句。
+```powershell
+runxc main.rux -o main.exe
+.\main.exe
+```
+
+## 語法概覽
+
+完整規格見 [docs/language-spec.md](docs/language-spec.md)。
+
+### 程式結構
+
+| 項目 | 說明 |
+| --- | --- |
+| `--init using <函式庫>` | 載入函式庫（`io`、`string`、`shell`），必須寫在最前面 |
+| `--main` … `--end` | 主要程式區塊，每份程式最多一個，可以省略 |
+| `--run <函數>` | 執行無參數函數（可省略括號） |
+| `--run <函數>(<參數>)` | 執行帶參數的函數 |
+| `--run shell("<指令>")` | 執行 Shell 指令 |
+| 函數宣告 | `名稱(參數) -> 回傳型別 { … }`，不使用 `fn` 等關鍵字 |
+
+所有 `--run` 與 `--main` **依原始碼順序**執行，並整合在同一個原生進入點中。函數宣告本身不會執行；名為 `main` 的函數只是普通函數。單行 `--run` 不需要 `--end`。
+
+> v0.0.1 的多行 `--run` … `--end` 區塊仍可使用，但已淘汰，編譯時會顯示警告 `W0001`，請改用 `--main` … `--end`。
+
+### 函數
 
 ```rux
-// 這是註解
---init using string
 --init using io
 
---run
-    int a = 7                 // 宣告整數變數
-    int b = a * 2 + 1         // 四則運算，先乘除後加減
-    a = (a + b) / 3           // 重新指定
-    string s = "你好\n"       // 字串（需要 using string）
-    io.write(s)               // 輸出，不換行
-    io.print(a)               // 輸出並換行
-    io.print(string.len(s))   // 字串長度（位元組）
---end
+multiply(int a, int b) -> int {
+    return a * b
+}
+
+calculate(int x) -> int {
+    return multiply(x, 2)      // 函數互相呼叫
+}
+
+main {                         // 無參數函數可以省略括號
+    io.print(calculate(100))   // 呼叫時必須加括號
+    io.print(square(12))       // 前向引用
+}
+
+square(int n) -> int {
+    int result = n * n         // 區域變數只存在於這個函數內
+    return result
+}
+
+--run main
 ```
 
-### 型別
+- 參數與回傳值支援 `int`、`string`；沒有宣告回傳型別的函數為 void。
+- 每個函數與 `--main` 都有獨立作用域，沒有全域變數。
+- 編譯器檢查：參數數量與型別、回傳型別、缺少 `return`、重複函數、未定義函數、作用域洩漏。
+
+### 型別、變數與運算
 
 | 型別 | 說明 |
 | --- | --- |
-| `int` | 64 位元有號整數。字面值範圍 0 ～ 9223372036854775807，可用 `_` 分隔（`1_000_000`）。 |
-| `string` | 不可變的 UTF-8 字串。使用 `string` 型別前必須 `--init using string`。 |
+| `int` | 64 位元有號整數；`+ - * /`，溢位環繞，`/` 向 0 截斷，除以 0 為執行期錯誤（結束碼 1） |
+| `string` | 不可變的 UTF-8 字串（使用此型別需要 `--init using string`） |
 
-### 陳述句
+### 標準函式庫
 
-| 形式 | 說明 |
+| 函式 | 說明 |
 | --- | --- |
-| `<型別> <名稱> = <運算式>` | 宣告變數（必須初始化，同名變數不可重複宣告） |
-| `<名稱> = <運算式>` | 重新指定（型別必須相同） |
-| `<函式庫>.<函式>(<參數>)` | 函式呼叫 |
+| `io.print(x)` | 輸出 `int` 或 `string` 並換行 |
+| `io.write(x)` | 輸出，不換行 |
+| `string.len(s)` | UTF-8 位元組長度 |
+| `shell(cmd)` | 執行 Shell 指令並回傳結束碼（需要 `--init using shell`） |
 
-### 運算式
+## Shell 與安全性
 
-- 整數字面值、字串字面值（跳脫字元：`\n` `\t` `\r` `\0` `\\` `\"`）、變數
-- 一元負號 `-`
-- 二元運算 `+` `-` `*` `/`（僅限 `int`），優先順序：`*` `/` 高於 `+` `-`，皆為左結合
-- 括號 `( )`
+`shell("…")` 只在**產生的原生程式執行時**才執行；runxc 在編譯期間絕不會執行 Shell 指令或任何使用者程式碼。
 
-### 整數語意
-
-- `+` `-` `*` 溢位時採二補數**環繞**（wrapping）。
-- `/` 向 0 截斷（`-7 / 2 == -3`）。
-- 除以 0 會在執行期輸出 `runX runtime error: division by zero` 到標準錯誤，並以結束碼 `1` 結束。
-- `int` 最小值 `/ -1` 依環繞語意得到最小值本身（不會當機）。
-
-## 標準函式庫
-
-| 函式庫 | 函式 | 說明 |
+| 平台 | 實作 | 額外依賴 |
 | --- | --- | --- |
-| `io` | `io.print(x)` | 輸出 `int` 或 `string`，並換行 |
-| `io` | `io.write(x)` | 輸出 `int` 或 `string`，不換行 |
-| `string` | `string.len(s)` | 回傳字串的 UTF-8 位元組長度（`int`） |
+| Windows | `CreateProcessW` 啟動 `<系統目錄>\cmd.exe /d /s /c "<指令>"`，指令轉為 UTF-16（支援 Unicode 指令與路徑） | 無（kernel32） |
+| Linux | 系統呼叫 `clone` + `execve("/bin/sh", ["sh", "-c", 指令])` + `wait4` | 無（靜態連結） |
+| macOS | libSystem 的 `posix_spawn` + `waitpid` | libSystem（macOS 不保證系統呼叫介面穩定）——**尚未實際測試** |
 
-標準函式庫不依賴 C 執行期，而是由編譯器直接產生原生機器碼（詳見[執行期設計](#執行期設計)）。
+- 子程序繼承標準輸入、輸出與錯誤；程式會等待子程序結束。
+- `shell(…)` 回傳結束碼；`--run shell(…)` 的結束碼非 0 時，整個程式以該結束碼結束（無法啟動 Shell 時為 127）。
+- Linux / macOS 被訊號終止的子程序回傳 128 + 訊號編號。
+- 不會提升權限。
 
-## 編譯錯誤
+> ⚠️ **Shell 注入風險**：指令會原封不動交給 `cmd.exe` 或 `/bin/sh`，`&`、`|`、`;`、`>`、`$()`、`%VAR%` 等都會生效。只執行你完全信任的指令，**不要把來自檔案、網路或使用者輸入的文字放進 `shell(…)`**。
 
-所有錯誤都帶有錯誤碼與「檔案:行:列」位置（行、列由 1 起算，列以字元計），並標示原始碼：
+## runx.toml 專案設定
 
-```text
-error[E0207]: 未定義的變數 `mesage`
- --> main.rux:6:14
-  |
-6 |     io.print(mesage)
-  |              ^^^^^^
+```toml
+[project]
+name = "HelloWorld"
+version = "0.0.1"
+entry = "main.rux"
 
-runxc: 錯誤：編譯失敗：共 1 個錯誤
+[build]
+target = "native"
+output = "build/HelloWorld.exe"
+optimization = 2
+auto_run = false
 ```
 
-| 錯誤碼 | 階段 | 說明 |
+| 設定 | 預設 | 說明 |
 | --- | --- | --- |
-| E0001 | 詞法 | 無法識別的字元或無效的數字 |
-| E0002 | 詞法 | 字串缺少結尾的 `"` |
-| E0003 | 詞法 | 無效的跳脫字元 |
-| E0004 | 詞法 | 整數字面值超出範圍 |
-| E0005 | 詞法 | 未知的指令（例如 `--start`） |
-| E0101 | 語法 | 遇到非預期的 Token |
-| E0102 | 語法 | 缺少 `--run` |
-| E0103 | 語法 | 缺少 `--end` |
-| E0104 | 語法 | `--end` 之後還有程式碼 |
-| E0105 | 語法 | `--init` 寫在 `--run` 之後 |
-| E0201 | 型別 | 未知的函式庫 |
-| E0202 | 型別 | 函式庫重複載入 |
-| E0203 | 型別 | 函式庫尚未載入（缺少 `--init using …`） |
-| E0204 | 型別 | 函式庫中沒有此函式 |
-| E0205 | 型別 | 參數數量錯誤 |
-| E0206 | 型別 | 型別不符 |
-| E0207 | 型別 | 未定義的變數 |
-| E0208 | 型別 | 變數重複宣告 |
-| E0209 | 型別 | 未知的型別 |
-| E0210 | 型別 | 沒有回傳值的運算式被當成值使用 |
-| E0211 | 型別 | 運算子不能用於此型別（例如字串相加） |
-| E0212 | 型別 | 沒有作用的運算式陳述 |
+| `project.name` | （必填） | 專案名稱 |
+| `project.version` | `"0.0.1"` | 專案版本 |
+| `project.entry` | `"main.rux"` | 入口原始碼 |
+| `build.target` | `"native"` | `native` 或 `x86_64-windows`、`aarch64-windows`、`x86_64-linux`、`aarch64-linux`、`x86_64-macos`、`aarch64-macos` |
+| `build.output` | `"build/<name>"` | 編譯產物路徑 |
+| `build.optimization` | `2` | `0` / `1` / `2` = Cranelift `none` / `speed` / `speed_and_size` |
+| `build.auto_run` | `false` | `runxc build` 成功後是否執行產生的原生程式 |
 
-語法分析與型別檢查會盡量一次回報多個錯誤；詞法錯誤會在進入語法分析前先回報。
+- 所有相對路徑以 `runx.toml` 所在目錄為基準。
+- 未知欄位、錯誤型別、不支援的目標或最佳化等級都會回報清楚的錯誤（含行列位置）。
+- `auto_run` 只控制「是否執行整個編譯產物」，不影響 `--run` 的行為。新專案預設 `false`，避免意外執行程式。
+
+## CLI
+
+| 指令 | 說明 |
+| --- | --- |
+| `runxc <檔案.rux> [-o 輸出]` | 單檔編譯（不會自動執行） |
+| `runxc new <名稱>` | 建立新專案 |
+| `runxc init` | 在目前目錄建立專案（不覆蓋既有的 `main.rux` 或 `runx.toml`） |
+| `runxc build` | 依 `runx.toml` 建置；`auto_run = true` 時執行 |
+| `runxc build --no-run` | 只建置，不執行 |
+| `runxc run` | 建置並執行（不論 `auto_run`），傳回程式的結束碼 |
+| `runxc clean` | 只刪除有 runxc 建置紀錄且 SHA-256 相符的產物 |
+| `runxc check [檔案.rux] [--message-format json]` | 只檢查錯誤 |
+
+| 選項 | 說明 |
+| --- | --- |
+| `--target <目標>` | 編譯目標（專案模式會覆蓋 `build.target`） |
+| `--emit exe\|obj\|ir` | 輸出種類（單檔模式） |
+| `--linker <程式>` | 指定連結器 |
+| `-O <0\|1\|2>` | 最佳化等級（單檔模式預設 1） |
+| `--version`、`--help` | 版本與說明 |
+
+- 編譯失敗時**絕不執行**舊的產物。
+- 目標與目前平台不同時，產物不會被執行，並顯示提示。
+- 結束碼：成功或被執行程式的結束碼；`1` 編譯／連結／設定錯誤；`2` 命令列參數錯誤。
+
+## VS Code 擴充套件
+
+位於 [`editors/vscode`](editors/vscode)，打包為 `dist/runx-language-support-0.0.2.vsix`：
+
+```powershell
+code --install-extension dist\runx-language-support-0.0.2.vsix
+```
+
+- `.rux` 語法高亮（`--init`、`--run`、`--main`、`--end`、自訂函數、參數、`return`、`->`、`shell`）
+- 自訂函數自動補全、Hover、跳轉至定義、大綱與符號列表
+- 透過 `runxc check` 的編譯錯誤診斷；`runx.toml` 專案識別、設定補全與說明
+- 自動縮排、括號配對、程式碼片段
+- 右上角按鈕：**Build**、**Build Only**、**Run**、**Select Target**；**F5** 建置並執行（**不含**原生斷點除錯）
+- 遵守 Workspace Trust：未受信任的工作區不建置、不執行原生程式或 Shell 指令
+
+所有建置與執行都交給 runxc；擴充套件中沒有 runX 直譯器。
 
 ## 編譯器架構
 
 ```text
- .rux 原始碼
-    │  lexer.rs     詞法分析（Token + 行列位置）
-    ▼
- Token
-    │  parser.rs    遞迴下降語法分析（含錯誤復原）
-    ▼
- AST（ast.rs）
-    │  typeck.rs    靜態型別檢查、函式庫載入檢查、名稱解析
-    ▼
- Typed AST
-    │  ir.rs        降轉為與架構無關的三位址 IR（虛擬暫存器 + 區域槽）
-    ▼
- runX IR
-    │  codegen.rs   降轉為 Cranelift IR → x86_64 / ARM64 機器碼
-    ▼
- 目的檔（COFF / ELF / Mach-O）
-    │  linker.rs    呼叫系統連結器
-    ▼
- 原生執行檔
+runX 原始碼 → Lexer → Parser → AST → 語意分析／型別檢查 → runX IR → Cranelift → 目的檔 → 連結器 → 原生執行檔
 ```
 
-| 模組 | 職責 |
-| --- | --- |
-| `src/diagnostic.rs` | `Span`（行、列）與錯誤訊息呈現 |
-| `src/lexer.rs` | 詞法分析 |
-| `src/ast.rs` | 抽象語法樹 |
-| `src/parser.rs` | 語法分析 |
-| `src/types.rs` | 型別定義 |
-| `src/stdlib.rs` | 標準函式庫的函式簽章 |
-| `src/typeck.rs` | 型別檢查，產生 Typed AST |
-| `src/ir.rs` | runX IR 定義、降轉、文字輸出（`--emit ir`） |
-| `src/target.rs` | 編譯目標（架構 × 作業系統） |
-| `src/codegen.rs` | Cranelift 後端與執行期 |
-| `src/linker.rs` | 尋找並呼叫連結器 |
-| `src/main.rs` | 命令列介面 |
+詳見 [docs/architecture.md](docs/architecture.md)。重點：
 
-runxc 沒有直譯器、沒有 Bytecode VM，也不會把 runX 轉譯成 C / Python / Rust 原始碼；每次編譯都會先產生原生目的檔並完成連結，之後才能執行。
-
-### runX IR 範例
-
-```text
-$ runxc examples\hello.rux --emit ir
-str.0 = "Hello, runX!"
-local.0: str
-fn main() {
-  %0: str = const str.0
-  store local.0, %0
-  %1: str = load local.0
-  write.str %1, nl
-  ret 0
-}
-```
-
-### 執行期設計
-
-產生的程式**不依賴 C 執行期（libc / CRT）**，因此執行檔非常小（Hello World 在 Windows 約 3.5 KB、Linux 約 1.7 KB）：
-
-| 平台 | 輸出方式 | 進入點 |
-| --- | --- | --- |
-| Windows | 直接呼叫 `kernel32.dll` 的 `GetStdHandle` / `WriteFile` / `ExitProcess`；啟動時將主控台切換為 UTF-8，結束時還原 | `runx_entry` |
-| Linux | 內嵌手寫的 `write` / `exit_group` 系統呼叫與 `_start`（x86_64 與 ARM64 各一份），靜態連結 | `_start` |
-| macOS | 呼叫 libSystem 的 `write` / `exit`（macOS 系統呼叫介面不穩定） | `main` |
-
-整數轉十進位、字串輸出迴圈、除以 0 檢查等，都以 Cranelift IR 撰寫並編譯成目標架構的機器碼。
-
-## 後端評估：LLVM 與 Cranelift
-
-| 面向 | LLVM（inkwell / llvm-sys） | Cranelift |
-| --- | --- | --- |
-| 安裝 | 需要預先安裝對應版本的 LLVM 開發套件，Windows 上特別麻煩 | 純 Rust crate，`cargo build` 即可 |
-| 建置時間 / 體積 | 大 | 小 |
-| 產生程式碼品質 | 最佳化非常強 | 品質不錯，最佳化較少 |
-| 目標架構 | 非常多 | x86_64、ARM64、RISC-V、s390x（足夠本專案） |
-| 目的檔輸出 | 內建 | `cranelift-object`（COFF / ELF / Mach-O） |
-| 交叉編譯 | 需要 LLVM 啟用對應目標 | 開啟 crate feature 即可 |
-
-**結論：v0.0.1 採用 Cranelift。** 本專案需要的是「容易建置、容易交叉編譯、能直接產生 x86_64 與 ARM64 目的檔」，而不是極致的最佳化。Cranelift 讓任何裝有 Rust 的人都能直接建置 runxc。由於前端先降轉為自有的 runX IR，日後若需要更強的最佳化，可以再增加 LLVM 後端而不影響前端。
-
-已知的 Cranelift 限制：`cranelift-object` 的 COFF 輸出不支援 ARM64 的 ADRP 頁面重定位，因此 `aarch64-windows` 目標的資料存取改用 64 位元絕對位址。
+- 每個 runX 函數都編譯成真正的原生函數，使用平台的呼叫慣例。
+- 所有執行指令整合在 `runx_main`，各平台只有一個作業系統進入點。
+- 未使用的函數與執行期（例如沒用到 `shell` 時的 Shell 執行期）不會被產生。
+- 後端選擇 Cranelift（純 Rust、免安裝、交叉編譯容易）；前端透過自有 IR 與後端解耦，日後可加入 LLVM 後端。
 
 ## 平台支援與驗證狀態
 
-v0.0.1 在 Windows 11 x64 上實際驗證的結果（✅ = 已實際測試；⚠️ = 尚未測試）：
+v0.0.2 在 Windows 11 x64 上實際驗證（`scripts\verify-cross.ps1`：**113 PASS / 0 FAIL / 44 未驗證**）：
 
-| 目標 | 產生目的檔 | 連結執行檔 | 實際執行 |
+| 目標 | 目的檔 | 連結 | 實際執行 |
 | --- | --- | --- | --- |
-| `x86_64-windows` | ✅ | ✅ MSVC `link.exe` | ✅ 本機執行 |
-| `aarch64-windows` | ✅ | ✅ `link.exe /MACHINE:ARM64` | ⚠️ 未測試（沒有 ARM64 Windows 裝置） |
-| `x86_64-linux` | ✅ | ✅ `rust-lld`（靜態連結） | ✅ WSL Ubuntu 原生執行 |
-| `aarch64-linux` | ✅ | ✅ `rust-lld`（靜態連結） | ✅ `qemu-aarch64` 模擬執行 |
-| `x86_64-macos` | ✅ | ⚠️ 未測試（需要 macOS） | ⚠️ 未測試 |
-| `aarch64-macos` | ✅ | ⚠️ 未測試（需要 macOS） | ⚠️ 未測試 |
+| `x86_64-windows` | ✅ | ✅ MSVC `link.exe` | ✅ 本機 |
+| `aarch64-windows` | ✅ | ✅ `link.exe /MACHINE:ARM64` | ⚠️ **未驗證**（沒有 ARM64 Windows 裝置） |
+| `x86_64-linux` | ✅ | ✅ `rust-lld`（靜態） | ✅ WSL Ubuntu 原生執行 |
+| `aarch64-linux` | ✅ | ✅ `rust-lld`（靜態） | ✅ `qemu-aarch64` 模擬執行 |
+| `x86_64-macos` | ✅ | ⚠️ **未驗證**（需要 macOS） | ⚠️ **未驗證** |
+| `aarch64-macos` | ✅ | ⚠️ **未驗證**（需要 macOS） | ⚠️ **未驗證** |
 
-「產生目的檔」的驗證方式：以 `object` crate 解析產物，確認檔案格式、CPU 架構與進入點符號正確（見 `tests/e2e.rs`）。
-跨架構驗證可用 `scripts\verify-cross.ps1` 重現。
+目的檔產生成功**不等於**完整的平台支援；macOS 與 ARM64 Windows 在實機執行前都視為未驗證。runxc 本身目前只在 Windows x64 上建置與測試過。
 
-runxc 編譯器本身目前只在 Windows x64 上建置與測試過。
+## 效能與執行檔體積
+
+在本機（Windows 11 x64 + WSL Ubuntu）以 `scripts\benchmark.ps1` 重新量測（runxc release 版，`-O 2`）：
+
+### 執行檔大小（bytes）
+
+| 程式 | x86_64-windows | aarch64-windows | x86_64-linux | aarch64-linux |
+| --- | ---: | ---: | ---: | ---: |
+| Hello World — v0.0.1 | 3,584 | 3,584 | 1,760 | 1,720 |
+| Hello World — **v0.0.2** | **3,072** | **3,072** | **1,400** | **1,400** |
+| 驗收程式（函數 + Shell）— v0.0.2 | 5,120 | 4,608 | 2,816 | 2,768 |
+| 參考：Rust Hello World（`rustc -O`） | 130,560 | — | — | — |
+
+v0.0.2 的 Hello World 比 v0.0.1 小，因為現在只產生程式實際用到的執行期（Hello World 不再包含整數輸出與除以 0 的處理）。
+
+### 編譯時間（Windows x86_64，20 次平均）
+
+| 動作 | 時間 |
+| --- | ---: |
+| hello.rux → 目的檔 | 13.3 ms |
+| hello.rux → 執行檔（含 `link.exe`） | 48.3 ms |
+| 驗收程式 → 目的檔 | 14.4 ms |
+| 驗收程式 → 執行檔（含 `link.exe`） | 49.6 ms |
+| v0.0.1 hello.rux → 執行檔（參考） | 49.1 ms |
+
+### 啟動時間（啟動到結束，200 次平均）
+
+| 程式 | Windows x86_64 | Linux x86_64（WSL，ext4） |
+| --- | ---: | ---: |
+| Hello World v0.0.1 | 9.46 ms | 0.560 ms |
+| Hello World v0.0.2 | 9.44 ms | 0.565 ms |
+| Rust Hello World | 10.26 ms | — |
+| `/bin/true`（參考） | — | 0.948 ms |
+
+Windows 的數字主要是建立程序本身的成本。
+
+### 記憶體（Linux x86_64 / WSL，`/usr/bin/time` 最大常駐記憶體）
+
+| 程式 | KB |
+| --- | ---: |
+| Hello World v0.0.2 | 392 |
+| 驗收程式 v0.0.2（含 `/bin/sh` 子程序） | 1,884 |
+| `/bin/true`（參考） | 1,536 |
+
+Windows 上的記憶體用量尚未量測。
 
 ## 測試
 
 ```powershell
-cargo test
+cargo test                           # 116 個 Rust 測試
+cd editors\vscode; npm install; npm test   # 12 個擴充套件測試
+.\scripts\verify-cross.ps1 -Qemu ~/runx-tools/qemu/ex/usr/bin/qemu-aarch64
 ```
 
-- **單元測試**（`src/*.rs`）：詞法、語法、型別檢查、IR 降轉、目標解析、錯誤訊息呈現。
-- **端到端測試**（`tests/e2e.rs`）：實際呼叫 `runxc` 編譯並執行原生程式、比對輸出；涵蓋 CLI（`--version`、`--help`、錯誤參數）、整數邊界與環繞、字串與跳脫字元、除以 0、編譯錯誤的行列位置、六個目標的目的檔格式，以及 Linux / Windows 兩種架構的連結產物。
+| 測試 | 數量 | 內容 |
+| --- | ---: | --- |
+| 單元測試（`src/`） | 53 | 詞法、語法、型別檢查、IR、目標、`runx.toml`、產物驗證 |
+| v0.0.1 端到端（`tests/e2e.rs`） | 23 | v0.0.1 的全部 47 個測試都保留並通過（24 個單元 + 23 個端到端） |
+| v0.0.2 端到端（`tests/e2e_v002.rs`） | 40 | 函數、作用域、ABI、`--run` 順序、舊語法相容、Shell、Unicode、無用程式碼移除、跨架構產物、`runx.toml`、`auto_run`、`--no-run`、結束碼、編譯失敗不執行舊產物、`clean` |
+| 跨架構（`tests/cross/`） | 10 個程式 | 6 個目標的目的檔與連結；Windows / Linux x86_64 / Linux ARM64 實際執行並比對輸出與結束碼 |
+| VS Code 擴充套件（`editors/vscode/test/`） | 12 | 符號分析、命令註冊、Workspace Trust、補全、Hover、跳轉、TextMate 語法（`vscode-textmate`） |
 
-> **防毒軟體注意事項**：部分防毒軟體（例如 Trend Micro）會在新執行檔產生後先掃描數秒，期間執行會得到「存取被拒」，甚至可能把剛產生的小型執行檔隔離或損毀。端到端測試會在遇到權限錯誤時自動重試；若仍失敗，請將專案的 `target` 目錄加入防毒軟體的排除清單。
+擴充套件的測試使用模擬的 VS Code API 與官方 TextMate 引擎；`.vsix` 已確認可以安裝到 VS Code 1.147，但編輯器中的互動操作**尚未手動驗證**。
 
-## 已知限制
+## 防毒軟體相容性
 
-v0.0.1 刻意保持精簡，以下功能**尚未實作**：
+部分防毒軟體（例如 Trend Micro PC-cillin）會在新執行檔產生後掃描數秒，期間拒絕存取，甚至可能隔離或清空剛產生的小型執行檔。runxc 的處理方式：
 
-- 控制流程（`if`、迴圈）、比較運算子、布林型別
-- 使用者自訂函式
-- 字串串接、字串格式化、讀取輸入
-- 浮點數
-- macOS 連結與執行尚未經過測試；Windows ARM64 執行檔尚未在實機上執行過
+- 連結後記錄 SHA-256（`<產物>.sha256`），執行前再次比對；同時驗證 PE / ELF / Mach-O 的基本結構與 CPU 架構。
+- 對暫時性的存取拒絕最多重試 30 次（約 15 秒）。
+- 產物消失、被修改或損毀時，會明確說明「可能是防毒軟體造成，並非編譯錯誤」。
+- 不會關閉防毒軟體、不會修改排除清單，也不以加殼、混淆等方式規避偵測。若持續受影響，請自行在防毒軟體中確認或排除建置輸出目錄。
+
+## 尚未完成的功能與限制
+
+- 沒有 `if`、迴圈、比較運算子與布林型別：遞迴已可編譯成原生的自我呼叫，但無法寫出會終止的遞迴。
+- 沒有字串串接、格式化、讀取輸入、浮點數、陣列、全域變數。
+- `--run` 的參數不能引用變數。
+- 沒有堆疊溢位保護：無限遞迴會讓程式當掉。
+- Linux / macOS 的 Shell 結束碼只有 8 位元（0–255）。
+- 字串中的 `\0` 會截斷 Shell 指令。
+- macOS：連結與執行（含 Shell）尚未測試；ARM64 Windows：已連結但尚未在實機執行。
+- runxc 本身只在 Windows x64 上建置與測試過；WSL 中沒有 Rust 工具鏈，Linux 是以交叉編譯的產物驗證。
+- VS Code 擴充套件尚未在編輯器中手動驗證互動；沒有原生除錯功能。
+- Windows 上有輸出的程式會在執行期間把主控台字碼頁切換為 UTF-8，結束時還原。
 
 ## 授權
 

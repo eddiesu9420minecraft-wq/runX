@@ -8,8 +8,12 @@ pub enum TokenKind {
     Init,
     /// `--run`
     Run,
+    /// `--main`
+    Main,
     /// `--end`
     End,
+    /// `return`
+    Return,
     /// `using`
     Using,
     Ident(String),
@@ -21,6 +25,10 @@ pub enum TokenKind {
     Slash,
     LParen,
     RParen,
+    LBrace,
+    RBrace,
+    /// `->`
+    Arrow,
     Comma,
     Dot,
     Assign,
@@ -34,7 +42,9 @@ impl TokenKind {
         match self {
             TokenKind::Init => "`--init`".into(),
             TokenKind::Run => "`--run`".into(),
+            TokenKind::Main => "`--main`".into(),
             TokenKind::End => "`--end`".into(),
+            TokenKind::Return => "`return`".into(),
             TokenKind::Using => "`using`".into(),
             TokenKind::Ident(s) => format!("識別字 `{s}`"),
             TokenKind::Int(v) => format!("整數 `{v}`"),
@@ -45,6 +55,9 @@ impl TokenKind {
             TokenKind::Slash => "`/`".into(),
             TokenKind::LParen => "`(`".into(),
             TokenKind::RParen => "`)`".into(),
+            TokenKind::LBrace => "`{`".into(),
+            TokenKind::RBrace => "`}`".into(),
+            TokenKind::Arrow => "`->`".into(),
             TokenKind::Comma => "`,`".into(),
             TokenKind::Dot => "`.`".into(),
             TokenKind::Assign => "`=`".into(),
@@ -119,6 +132,11 @@ impl<'a> Lexer<'a> {
                         self.bump();
                     }
                 }
+                '-' if self.peek2().1 == Some('>') => {
+                    self.bump();
+                    self.bump();
+                    self.push(TokenKind::Arrow, line, col);
+                }
                 '-' if matches!(self.peek2(), (_, Some('-'))) && self.directive_follows() => {
                     self.directive(line, col)
                 }
@@ -126,10 +144,10 @@ impl<'a> Lexer<'a> {
                 '"' => self.string(line, col),
                 c if c.is_alphabetic() || c == '_' => {
                     let word = self.word();
-                    let kind = if word == "using" {
-                        TokenKind::Using
-                    } else {
-                        TokenKind::Ident(word)
+                    let kind = match word.as_str() {
+                        "using" => TokenKind::Using,
+                        "return" => TokenKind::Return,
+                        _ => TokenKind::Ident(word),
                     };
                     self.push(kind, line, col);
                 }
@@ -141,6 +159,8 @@ impl<'a> Lexer<'a> {
                         '*' => TokenKind::Star,
                         '/' => TokenKind::Slash,
                         '(' => TokenKind::LParen,
+                        '{' => TokenKind::LBrace,
+                        '}' => TokenKind::RBrace,
                         ')' => TokenKind::RParen,
                         ',' => TokenKind::Comma,
                         '.' => TokenKind::Dot,
@@ -193,11 +213,12 @@ impl<'a> Lexer<'a> {
         let kind = match word.as_str() {
             "init" => TokenKind::Init,
             "run" => TokenKind::Run,
+            "main" => TokenKind::Main,
             "end" => TokenKind::End,
             _ => {
                 self.errors.push(Diagnostic::new(
                     "E0005",
-                    format!("未知的指令 `--{word}`（可用：--init、--run、--end）"),
+                    format!("未知的指令 `--{word}`（可用：--init、--run、--main、--end）"),
                     Span::new(line, col, self.col - col),
                 ));
                 return;
@@ -362,6 +383,36 @@ mod tests {
     fn strings_with_escapes() {
         assert_eq!(kinds(r#""a\n\"b\"""#), vec![Str("a\n\"b\"".into()), Eof]);
         assert_eq!(kinds("\"你好\""), vec![Str("你好".into()), Eof]);
+    }
+
+    #[test]
+    fn v002_tokens() {
+        assert_eq!(
+            kinds(
+                "--main
+add(int a) -> int { return a }
+--end"
+            ),
+            vec![
+                Main,
+                Newline,
+                Ident("add".into()),
+                LParen,
+                Ident("int".into()),
+                Ident("a".into()),
+                RParen,
+                Arrow,
+                Ident("int".into()),
+                LBrace,
+                Return,
+                Ident("a".into()),
+                RBrace,
+                Newline,
+                End,
+                Eof
+            ]
+        );
+        assert_eq!(lex("a - >b").unwrap_err()[0].code, "E0001");
     }
 
     #[test]

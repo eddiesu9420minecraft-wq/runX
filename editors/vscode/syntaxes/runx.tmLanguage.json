@@ -1,0 +1,108 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "runX",
+  "scopeName": "source.runx",
+  "patterns": [
+    { "include": "#comment" },
+    { "include": "#init" },
+    { "include": "#run-target" },
+    { "include": "#directive" },
+    { "include": "#function-declaration" },
+    { "include": "#statement" }
+  ],
+  "repository": {
+    "comment": {
+      "match": "//.*$",
+      "name": "comment.line.double-slash.runx"
+    },
+    "init": {
+      "match": "^\\s*(--init)\\s+(using)\\s+([\\p{L}_][\\p{L}\\p{N}_]*)",
+      "captures": {
+        "1": { "name": "keyword.control.directive.init.runx" },
+        "2": { "name": "keyword.other.using.runx" },
+        "3": { "name": "entity.name.namespace.library.runx" }
+      }
+    },
+    "run-target": {
+      "match": "^\\s*(--run)\\s+(?:(shell)|([\\p{L}_][\\p{L}\\p{N}_]*))\\b",
+      "captures": {
+        "1": { "name": "keyword.control.directive.run.runx" },
+        "2": { "name": "support.function.builtin.shell.runx" },
+        "3": { "name": "entity.name.function.call.runx" }
+      }
+    },
+    "directive": {
+      "match": "^\\s*(--(?:main|run|end|init))\\b",
+      "captures": {
+        "1": { "name": "keyword.control.directive.runx" }
+      }
+    },
+    "function-declaration": {
+      "comment": "name(params) -> type {   或   name -> type {   或   name {",
+      "begin": "^\\s*(?!return\\b)([\\p{L}_][\\p{L}\\p{N}_]*)\\s*(?=(?:\\([^)]*\\))?\\s*(?:->\\s*[\\p{L}_][\\p{L}\\p{N}_]*)?\\s*\\{)",
+      "beginCaptures": {
+        "1": { "name": "entity.name.function.declaration.runx" }
+      },
+      "end": "\\{",
+      "endCaptures": {
+        "0": { "name": "punctuation.section.block.begin.runx" }
+      },
+      "patterns": [
+        {
+          "match": "\\b(int|string)\\s+([\\p{L}_][\\p{L}\\p{N}_]*)",
+          "captures": {
+            "1": { "name": "storage.type.runx" },
+            "2": { "name": "variable.parameter.runx" }
+          }
+        },
+        {
+          "match": "(->)\\s*([\\p{L}_][\\p{L}\\p{N}_]*)",
+          "captures": {
+            "1": { "name": "keyword.operator.arrow.runx" },
+            "2": { "name": "storage.type.return.runx" }
+          }
+        },
+        { "match": "[(),]", "name": "punctuation.separator.runx" }
+      ]
+    },
+    "statement": {
+      "patterns": [
+        { "include": "#comment" },
+        { "include": "#string" },
+        { "match": "\\breturn\\b", "name": "keyword.control.return.runx" },
+        { "match": "->", "name": "keyword.operator.arrow.runx" },
+        {
+          "match": "\\b(io|string|shell)(\\.)([\\p{L}_][\\p{L}\\p{N}_]*)",
+          "captures": {
+            "1": { "name": "support.class.library.runx" },
+            "2": { "name": "punctuation.accessor.runx" },
+            "3": { "name": "support.function.library.runx" }
+          }
+        },
+        { "match": "\\bshell(?=\\s*\\()", "name": "support.function.builtin.shell.runx" },
+        {
+          "match": "\\b(int|string)\\s+([\\p{L}_][\\p{L}\\p{N}_]*)\\s*(?==)",
+          "captures": {
+            "1": { "name": "storage.type.runx" },
+            "2": { "name": "variable.other.declaration.runx" }
+          }
+        },
+        { "match": "\\b(int|string)\\b", "name": "storage.type.runx" },
+        { "match": "\\b([\\p{L}_][\\p{L}\\p{N}_]*)(?=\\s*\\()", "name": "entity.name.function.call.runx" },
+        { "match": "\\b\\d[\\d_]*\\b", "name": "constant.numeric.integer.runx" },
+        { "match": "[+\\-*/]", "name": "keyword.operator.arithmetic.runx" },
+        { "match": "=", "name": "keyword.operator.assignment.runx" },
+        { "match": "[{}]", "name": "punctuation.section.block.runx" }
+      ]
+    },
+    "string": {
+      "begin": "\"",
+      "end": "\"|$",
+      "name": "string.quoted.double.runx",
+      "patterns": [
+        { "match": "\\\\[ntr0\\\\\"]", "name": "constant.character.escape.runx" },
+        { "match": "\\\\.", "name": "invalid.illegal.escape.runx" }
+      ]
+    }
+  }
+}

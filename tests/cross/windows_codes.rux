@@ -1,0 +1,6 @@
+--init using io
+--init using shell
+--main
+    io.print(shell("exit 300"))
+    io.print(shell("runx_no_such_command_xyz 2>nul"))
+--end
