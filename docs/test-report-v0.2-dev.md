@@ -45,6 +45,10 @@ VS Code 擴充套件的 node 測試：本機 22 個（4 個 grammar 測試因本
 | macOS，Apple M2 | 陣列、結構、字串程式輸出 | 正確 |
 | macOS，Apple M2 | **透過 SSH 實際執行 lldb 除錯** | **未執行**：系統的開發者模式關閉（`DevToolsSecurity -status`），開啟需要使用者以管理員執行 `sudo DevToolsSecurity -enable`。macOS 上的實際除錯由 CI runner 驗證。 |
 
+## 3.1 在 Create Your World Studio 中的實際使用（CYWS 工作階段回報）
+
+CYWS 提交 `8827965`，使用本分支 `c8c94f7` 的 runxc（以 `CYWS_RUNXC` 指定），在 Windows 上的 CYWS 視窗中：GUI 測試 46/46 通過——編輯 RunX 專案、建置並執行；點擊邊欄設定中斷點後開始除錯，停在 `add` 的 `int sum = a + b`（a=0、b=1）；呼叫堆疊顯示 `add` 與 `--main`；Watch `a * 10 + b` = 1；Step Over 後 sum=1；Continue 停在下一次呼叫（a=1、b=2）；停止後工作階段結束。輸入時 LSP 即時顯示診斷。無介面的 `cyws debug -b main.rux:4 --watch …` 也可運作。回報中沒有 runxc 錯誤。**未測試**：在 CYWS 中於 macOS / Linux 除錯（Mac 的開發者模式關閉）。
+
 ## 4. 本次修正的錯誤
 
 | 錯誤 | 影響 | 修正 |
