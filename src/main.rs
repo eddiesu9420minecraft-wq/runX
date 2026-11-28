@@ -3,6 +3,8 @@
 //! All compiler output (logs and diagnostics) goes to stderr through [`runx::log`];
 //! stdout is reserved for program output, `--emit ir` and `check --message-format json`.
 
+mod cli_tools;
+
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
@@ -24,7 +26,7 @@ enum Emit {
 }
 
 /// Why a command failed.
-enum Failure {
+pub(crate) enum Failure {
     /// Print this message as an ERROR log line.
     Msg(String),
     /// Already reported (e.g. compiler diagnostics + summary).
@@ -44,7 +46,7 @@ impl From<&str> for Failure {
 }
 
 /// Success carries the exit code runxc should return.
-type CmdResult = Result<i32, Failure>;
+pub(crate) type CmdResult = Result<i32, Failure>;
 
 fn help() -> String {
     format!(
@@ -60,6 +62,14 @@ USAGE:
     runxc clean                       Remove build artifacts created by runxc
     runxc check [FILE.rux] [--message-format json]
                                       Report errors without generating code
+    runxc fmt [FILE.rux...] [--check] [--stdin]
+                                      Format source files (default: the whole project)
+    runxc test [FILTER] [--profile debug|release] [--message-format json]
+                                      Build and run tests/*.rux (expected output in .out / .code)
+    runxc doctor [--message-format json]
+                                      Check the linker, debugger and project on this machine
+    runxc lsp [--stdio]               Language Server Protocol server (for editors)
+    runxc dap                         Debug Adapter Protocol server (for editors)
 
 OPTIONS:
     -o, --output <PATH>     Output path (single-file mode; default: next to the input)
@@ -68,6 +78,11 @@ OPTIONS:
         --linker <PROGRAM>  Linker to use (link.exe, lld-link, ld.lld, rust-lld, cc, ...)
     -O <LEVEL>              Optimization level 0, 1 or 2 (Cranelift none / speed / speed_and_size)
         --no-run            build: compile only, even if auto_run = true
+        --profile <NAME>    build / run / test: debug (opt 0 + PDB/DWARF, build/debug/) or release
+        --release           Same as --profile release (the default for build and run)
+    -g                      Single file: generate debug information (PDB / DWARF)
+        --message-format json
+                            check / build / test / fmt / doctor: machine-readable output on stdout
 
 LOGGING:
         --verbose           Show every compilation stage
@@ -93,7 +108,7 @@ EXAMPLES:
 
 /// Parsed command-line options.
 #[derive(Default)]
-struct Opts {
+pub(crate) struct Opts {
     positional: Vec<String>,
     output: Option<PathBuf>,
     target: Option<Target>,
@@ -116,7 +131,7 @@ struct Opts {
 
 /// Build profile of project mode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Profile {
+pub(crate) enum Profile {
     /// Opt-level 0, every local in a stack slot, PDB / DWARF; output in `build/debug/`.
     Debug,
     /// The `runx.toml` settings (the default).
@@ -225,7 +240,7 @@ fn print_diagnostics(diags: &[Diagnostic], file: &str, source: &str) {
     }
 }
 
-fn plural(n: usize, word: &str) -> String {
+pub(crate) fn plural(n: usize, word: &str) -> String {
     if n == 1 {
         format!("1 {word}")
     } else {
@@ -386,7 +401,7 @@ fn link_and_verify(
 }
 
 /// Display a path relative to the current directory when it is inside it.
-fn shown(p: &Path) -> String {
+pub(crate) fn shown(p: &Path) -> String {
     std::env::current_dir()
         .ok()
         .and_then(|cwd| p.strip_prefix(&cwd).ok().map(|r| r.display().to_string()))
@@ -508,7 +523,7 @@ fn cmd_single(o: Opts) -> CmdResult {
 
 // ───────────── project mode ─────────────
 
-fn current_dir() -> Result<PathBuf, String> {
+pub(crate) fn current_dir() -> Result<PathBuf, String> {
     std::env::current_dir().map_err(|e| format!("cannot determine the current directory: {e}"))
 }
 
@@ -597,6 +612,12 @@ fn cmd_build(o: Opts, force_run: bool) -> CmdResult {
     if force_run && o.no_run {
         return Err("`runxc run` cannot be combined with `--no-run`".into());
     }
+    if force_run && o.json {
+        return Err(
+            "`--message-format json` is for `runxc build` (which then never runs the program)"
+                .into(),
+        );
+    }
     if o.debug_info {
         return Err("use `--profile debug` in project mode (`-g` is for a single file)".into());
     }
@@ -624,14 +645,31 @@ fn cmd_build(o: Opts, force_run: bool) -> CmdResult {
         opt_label(p.opt(), p.opt_level),
         if debug_info { ", debug profile" } else { "" }
     );
+    let profile_name = if debug_info { "debug" } else { "release" };
+    // `--message-format json`: one JSON object on stdout; the program is not run.
+    let json_fail = |f: Failure| -> Failure {
+        if o.json {
+            let error = match &f {
+                Failure::Msg(m) => json_escape(m),
+                Failure::Reported => "null".into(),
+            };
+            println!(
+                "{{\"success\":false,\"profile\":\"{profile_name}\",\"error\":{error},\"diagnostics\":[{}]}}",
+                diagnostics_json(&p.entry).join(",")
+            );
+        }
+        f
+    };
     // On a compile error we stop here: an old executable is never run.
-    let (object, _, compile_time) = compile_file(&p.entry, p.target, p.opt_level, debug_info)?;
+    let (object, _, compile_time) =
+        compile_file(&p.entry, p.target, p.opt_level, debug_info).map_err(json_fail)?;
     if let Some(dir) = p.output.parent() {
         std::fs::create_dir_all(dir)
-            .map_err(|e| format!("cannot create `{}`: {e}", dir.display()))?;
+            .map_err(|e| json_fail(format!("cannot create `{}`: {e}", dir.display()).into()))?;
     }
     let (hash, link_time) =
-        link_and_verify(object, &p.output, p.target, o.linker.as_deref(), debug_info)?;
+        link_and_verify(object, &p.output, p.target, o.linker.as_deref(), debug_info)
+            .map_err(json_fail)?;
     artifact::write_record(&p.output, &hash)
         .map_err(|e| format!("cannot write the SHA-256 record: {e}"))?;
     let pdb = linker::pdb_path(&p.output);
@@ -655,6 +693,28 @@ fn cmd_build(o: Opts, force_run: bool) -> CmdResult {
         "SHA-256 {hash} (recorded in {})",
         artifact::record_path(&p.output).display()
     );
+    if o.json {
+        let size = std::fs::metadata(&p.output).map(|m| m.len()).unwrap_or(0);
+        let symbols = if !debug_info {
+            "null".to_string()
+        } else if p.target.os == runx::target::Os::Windows {
+            json_escape(&pdb.display().to_string())
+        } else if p.target.os == runx::target::Os::MacOs {
+            json_escape(&linker::dsym_path(&p.output).display().to_string())
+        } else {
+            json_escape(&p.output.display().to_string())
+        };
+        println!(
+            "{{\"success\":true,\"profile\":\"{profile_name}\",\"target\":\"{}\",\"artifact\":{},\"debugSymbols\":{symbols},\"size\":{size},\"sha256\":\"{hash}\",\"compileMs\":{:.3},\"linkMs\":{:.3},\"totalMs\":{:.3},\"diagnostics\":[{}]}}",
+            p.target,
+            json_escape(&p.output.display().to_string()),
+            compile_time.as_secs_f64() * 1000.0,
+            link_time.as_secs_f64() * 1000.0,
+            started.elapsed().as_secs_f64() * 1000.0,
+            diagnostics_json(&p.entry).join(",")
+        );
+        return Ok(0);
+    }
 
     let run_it = if force_run {
         true
@@ -801,8 +861,38 @@ fn clean_one(root: &Path, exe: &Path) -> Result<Vec<String>, Failure> {
     Ok(removed)
 }
 
-fn json_escape(s: &str) -> String {
+pub(crate) fn json_escape(s: &str) -> String {
     serde_json::to_string(s).unwrap()
+}
+
+/// One diagnostic in the `--message-format json` shape (shared by check / build / test).
+fn diag_json(file: &str, d: &Diagnostic) -> String {
+    format!(
+        "{{\"file\":{},\"severity\":\"{}\",\"code\":\"{}\",\"message\":{},\"help\":{},\"line\":{},\"column\":{},\"length\":{}}}",
+        json_escape(file),
+        d.level(),
+        d.code,
+        json_escape(&d.message),
+        d.help
+            .as_deref()
+            .map(json_escape)
+            .unwrap_or_else(|| "null".into()),
+        d.span.line,
+        d.span.col,
+        d.span.len
+    )
+}
+
+/// The diagnostics of a file that failed to compile, as JSON items.
+fn diagnostics_json(src: &Path) -> Vec<String> {
+    let file = src.display().to_string();
+    match std::fs::read_to_string(src) {
+        Ok(source) => match runx::compile(&source) {
+            Ok(c) => c.warnings.iter().map(|d| diag_json(&file, d)).collect(),
+            Err(d) => d.iter().map(|d| diag_json(&file, d)).collect(),
+        },
+        Err(_) => Vec::new(),
+    }
 }
 
 fn cmd_check(o: Opts) -> CmdResult {
@@ -831,25 +921,7 @@ fn cmd_check(o: Opts) -> CmdResult {
         Err(d) => (d, false),
     };
     if o.json {
-        let items: Vec<String> = diags
-            .iter()
-            .map(|d| {
-                format!(
-                    "{{\"file\":{},\"severity\":\"{}\",\"code\":\"{}\",\"message\":{},\"help\":{},\"line\":{},\"column\":{},\"length\":{}}}",
-                    json_escape(&file),
-                    d.level(),
-                    d.code,
-                    json_escape(&d.message),
-                    d.help
-                        .as_deref()
-                        .map(json_escape)
-                        .unwrap_or_else(|| "null".into()),
-                    d.span.line,
-                    d.span.col,
-                    d.span.len
-                )
-            })
-            .collect();
+        let items: Vec<String> = diags.iter().map(|d| diag_json(&file, d)).collect();
         println!("{{\"diagnostics\":[{}]}}", items.join(","));
         return Ok(if ok { 0 } else { 1 });
     }
@@ -895,7 +967,9 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     }
     let (cmd, rest) = match args.first().map(String::as_str) {
-        Some(c @ ("new" | "init" | "build" | "run" | "clean" | "check")) => (c, &args[1..]),
+        Some(
+            c @ ("new" | "init" | "build" | "run" | "clean" | "check" | "fmt" | "test" | "doctor"),
+        ) => (c, &args[1..]),
         _ => ("", &args[..]),
     };
     let opts = match parse_opts(rest) {
@@ -918,6 +992,9 @@ fn main() -> ExitCode {
         "run" => cmd_build(opts, true),
         "clean" => cmd_clean(opts),
         "check" => cmd_check(opts),
+        "fmt" => cli_tools::cmd_fmt(opts),
+        "test" => cli_tools::cmd_test(opts),
+        "doctor" => cli_tools::cmd_doctor(opts),
         _ if opts.positional.is_empty() => {
             error!("no input file (see `runxc --help`)");
             return ExitCode::from(2);

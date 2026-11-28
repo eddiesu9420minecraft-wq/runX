@@ -99,6 +99,17 @@ pub fn link_with(
     Ok(info)
 }
 
+/// The linker runxc would use for `target` (for `runxc doctor`).
+pub fn find_linker(target: Target, linker: Option<&str>) -> Result<String, String> {
+    let (obj, exe) = (Path::new("x.o"), Path::new("x"));
+    let cmd = match target.os {
+        Os::Windows => windows_command(obj, exe, target, linker)?,
+        Os::Linux => linux_command(obj, exe, target, linker)?,
+        Os::MacOs => macos_command(obj, exe, target, linker)?,
+    };
+    Ok(cmd.get_program().to_string_lossy().to_string())
+}
+
 /// Main-thread stack reserve of Windows executables, in bytes (8 MiB).
 pub const WINDOWS_STACK_RESERVE: u64 = 8 * 1024 * 1024;
 
