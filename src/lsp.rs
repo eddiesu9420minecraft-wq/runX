@@ -62,6 +62,39 @@ pub fn uri_to_path(uri: &str) -> Option<std::path::PathBuf> {
     }))
 }
 
+/// The URI of `p` written the way the client writes `sample`: VS Code / Monaco send
+/// Windows paths as `file:///d%3A/...` (lower-case drive, encoded colon) and match
+/// URIs as strings, so a URI runxc makes up for another file (a module) must use
+/// the same spelling.
+pub fn uri_like(p: &std::path::Path, sample: &str) -> String {
+    let base = path_to_uri(p);
+    let (Some(rest), Some(ours)) = (
+        sample.strip_prefix("file:///"),
+        base.strip_prefix("file:///"),
+    ) else {
+        return base;
+    };
+    let (b, o) = (rest.as_bytes(), ours.as_bytes());
+    if !(b.len() > 1
+        && b[0].is_ascii_alphabetic()
+        && o.len() > 2
+        && o[0].is_ascii_alphabetic()
+        && o[1] == b':')
+    {
+        return base;
+    }
+    let drive = if b[0].is_ascii_lowercase() {
+        o[0].to_ascii_lowercase() as char
+    } else {
+        o[0].to_ascii_uppercase() as char
+    };
+    let colon = match rest.get(1..4) {
+        Some(c) if c.eq_ignore_ascii_case("%3a") => c,
+        _ => ":",
+    };
+    format!("file:///{drive}{colon}{}", &ours[2..])
+}
+
 /// The `file://` URI of a path (UTF-8 and reserved characters percent-encoded).
 pub fn path_to_uri(p: &std::path::Path) -> String {
     let s = p.to_string_lossy().replace('\\', "/");
@@ -246,7 +279,7 @@ impl Server {
                 uri.to_string()
             } else {
                 match analysis.sources.path(f) {
-                    Some(p) => path_to_uri(p),
+                    Some(p) => uri_like(p, uri),
                     None => continue,
                 }
             };
@@ -274,7 +307,7 @@ impl Server {
                 .analysis
                 .sources
                 .path(s.file)
-                .map(path_to_uri)
+                .map(|p| uri_like(p, &doc.uri))
                 .unwrap_or_default();
             json!({ "uri": uri, "range": lsp_range(doc.analysis.sources.text(s.file), s) })
         }
@@ -751,6 +784,37 @@ pub fn run() -> i32 {
                 eprintln!("runxc lsp: {e}");
                 return 1;
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod uri_tests {
+    use super::*;
+
+    #[test]
+    fn module_uris_follow_the_client_spelling() {
+        if cfg!(windows) {
+            let p = std::path::Path::new(r"D:\a b\util.rux");
+            assert_eq!(
+                uri_like(p, "file:///d%3A/x/main.rux"),
+                "file:///d%3A/a%20b/util.rux"
+            );
+            assert_eq!(
+                uri_like(p, "file:///D:/x/main.rux"),
+                "file:///D:/a%20b/util.rux"
+            );
+            assert_eq!(
+                uri_like(p, "file:///c%3a/x/main.rux"),
+                "file:///d%3a/a%20b/util.rux"
+            );
+            assert_eq!(
+                uri_to_path(&uri_like(p, "file:///d%3A/m.rux")).unwrap(),
+                std::path::PathBuf::from(r"d:\a b\util.rux")
+            );
+        } else {
+            let p = std::path::Path::new("/a b/util.rux");
+            assert_eq!(uri_like(p, "file:///x/main.rux"), "file:///a%20b/util.rux");
         }
     }
 }
