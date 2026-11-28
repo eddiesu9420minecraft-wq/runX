@@ -862,6 +862,13 @@ fn cmd_clean(o: Opts) -> CmdResult {
         .join(debug_exe.file_name().unwrap_or_default());
     if !debug_exe.exists() && dsym_dwarf.is_file() && std::fs::remove_dir_all(&dsym).is_ok() {
         removed.push(dsym.display().to_string());
+        // build/debug can be empty only now.
+        if let Some(dir) = debug_exe.parent()
+            && dir.starts_with(&p.root)
+            && std::fs::remove_dir(dir).is_ok()
+        {
+            removed.push(dir.display().to_string());
+        }
     }
     if !any {
         info!(
