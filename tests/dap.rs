@@ -96,6 +96,22 @@ impl Dap {
         }
     }
 
+    /// The adapter must exit after `disconnect` (within 20 s).
+    fn finish(&mut self) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                assert!(status.success(), "runxc dap exited with {status}");
+                return;
+            }
+            if std::time::Instant::now() > deadline {
+                let _ = self.child.kill();
+                panic!("runxc dap did not exit after disconnect");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     fn next_msg(&mut self) -> Value {
         let m = self
             .rx
@@ -336,7 +352,7 @@ fn breakpoint_stack_variables_steps_and_exit() {
     let out = d.output.replace("\r\n", "\n");
     assert!(out.contains("結果\n104\n"), "program output: {out:?}");
     let _ = d.request("disconnect", json!({}));
-    let _ = d.child.wait();
+    d.finish();
 }
 
 #[test]
@@ -348,7 +364,7 @@ fn build_errors_fail_the_launch() {
     let dir = project("broken");
     std::fs::write(dir.join("main.rux"), "--main\n    int x = true\n--end\n").unwrap();
     let mut d = Dap::start();
-    d.request("initialize", json!({ "adapterID": "runx" }));
+    d.request("initialize", json!({ "adapterID": "runx", "pathFormat": "path" }));
     let s = d.send("launch", json!({ "program": dir.to_string_lossy() }));
     let mut console = String::new();
     loop {
@@ -370,5 +386,5 @@ fn build_errors_fail_the_launch() {
         "compiler messages reach the Debug Console: {console}"
     );
     let _ = d.send("disconnect", json!({}));
-    let _ = d.child.wait();
+    d.finish();
 }
