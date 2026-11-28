@@ -84,6 +84,8 @@ enum Kind {
     Str,
     /// A pointer to an array header `{ len, cap, data }` (element kind).
     Array(ElemKind),
+    /// A pointer to a struct (PDB type index of the structure).
+    Struct(u32),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -470,7 +472,8 @@ impl Engine {
                 "int[]" => return Kind::Array(ElemKind::Int),
                 "bool[]" => return Kind::Array(ElemKind::Bool),
                 "string[]" => return Kind::Array(ElemKind::Str),
-                _ => {}
+                "" => {}
+                _ => return Kind::Struct(pointee),
             }
         }
         match self.type_len(ti) {
@@ -587,8 +590,53 @@ impl Engine {
         out
     }
 
+    /// Fields of a struct type: (name, byte offset, kind).
+    fn struct_fields(&self, ti: u32) -> Vec<(String, u64, Kind)> {
+        let n = self.type_info_u32(ti, TI_GET_CHILDRENCOUNT) as usize;
+        if n == 0 || n > 4096 {
+            return Vec::new();
+        }
+        // TI_FINDCHILDREN_PARAMS: Count, Start, then Count child ids.
+        let mut buf = vec![0u32; 2 + n];
+        buf[0] = n as u32;
+        unsafe {
+            SymGetTypeInfo(
+                self.hp,
+                self.base,
+                ti,
+                TI_FINDCHILDREN,
+                buf.as_mut_ptr() as *mut c_void,
+            );
+        }
+        buf[2..]
+            .iter()
+            .map(|&child| {
+                let off = self.type_info_u32(child, TI_GET_OFFSET) as u64;
+                let fty = self.type_info_u32(child, TI_GET_TYPEID);
+                (self.type_name(child), off, self.kind_of(fty))
+            })
+            .collect()
+    }
+
     fn read_value(&self, addr: u64, kind: Kind) -> Val {
+        self.read_value_depth(addr, kind, 0)
+    }
+
+    fn read_value_depth(&self, addr: u64, kind: Kind, depth: u32) -> Val {
         match kind {
+            Kind::Struct(ti) => {
+                let p = self.read_u64(addr).unwrap_or(0);
+                let name = self.type_name(ti);
+                if p == 0 || depth > 4 {
+                    return Val::Struct(name, Vec::new());
+                }
+                let fields = self
+                    .struct_fields(ti)
+                    .into_iter()
+                    .map(|(n, off, k)| (n, self.read_value_depth(p + off, k, depth + 1)))
+                    .collect();
+                Val::Struct(name, fields)
+            }
             Kind::Array(e) => {
                 let hdr = self.read_u64(addr).unwrap_or(0);
                 if hdr == 0 {

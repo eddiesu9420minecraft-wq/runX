@@ -17,11 +17,14 @@ pub enum Val {
     Str(String),
     /// An array: element type name and the elements that were read.
     Array(&'static str, Vec<Val>),
+    /// A struct: type name and fields.
+    Struct(String, Vec<(String, Val)>),
 }
 
 impl Val {
-    pub fn type_name(&self) -> &'static str {
+    pub fn type_name(&self) -> &str {
         match self {
+            Val::Struct(n, _) => n,
             Val::Int(_) => "int",
             Val::Bool(_) => "bool",
             Val::Str(_) => "string",
@@ -35,6 +38,13 @@ impl Val {
             Val::Int(v) => v.to_string(),
             Val::Bool(v) => v.to_string(),
             Val::Str(s) => quote(s),
+            Val::Struct(name, fields) => {
+                let f: Vec<String> = fields
+                    .iter()
+                    .map(|(n, v)| format!("{n}: {}", v.display()))
+                    .collect();
+                format!("{name} {{ {} }}", f.join(", "))
+            }
             Val::Array(_, items) => {
                 let shown: Vec<String> = items.iter().take(100).map(|v| v.display()).collect();
                 let more = if items.len() > 100 { ", …" } else { "" };
@@ -104,6 +114,19 @@ pub fn eval_expr(e: &Expr, lookup: &dyn Fn(&str) -> Option<Val>) -> Result<Val, 
         ExprKind::Int(v) => Val::Int(*v),
         ExprKind::Bool(v) => Val::Bool(*v),
         ExprKind::Str(s) => Val::Str(s.clone()),
+        ExprKind::Field { base, field } => match eval_expr(base, lookup)? {
+            Val::Struct(name, fields) => fields
+                .into_iter()
+                .find(|(n, _)| *n == field.name)
+                .map(|(_, v)| v)
+                .ok_or_else(|| format!("struct `{name}` has no field `{}`", field.name))?,
+            other => {
+                return Err(format!(
+                    "a value of type `{}` has no fields",
+                    other.type_name()
+                ));
+            }
+        },
         ExprKind::ArrayLit(_) => {
             return Err("array literals are not evaluated in the debugger".into());
         }
@@ -121,6 +144,18 @@ pub fn eval_expr(e: &Expr, lookup: &dyn Fn(&str) -> Option<Val>) -> Result<Val, 
                     ));
                 }
             }
+        }
+        ExprKind::Member { base, member }
+            if matches!(lookup(&base.name), Some(Val::Struct(..))) =>
+        {
+            let Some(Val::Struct(name, fields)) = lookup(&base.name) else {
+                unreachable!()
+            };
+            fields
+                .into_iter()
+                .find(|(n, _)| *n == member.name)
+                .map(|(_, v)| v)
+                .ok_or_else(|| format!("struct `{name}` has no field `{}`", member.name))?
         }
         ExprKind::Member { base, member } => {
             let name = format!("{}.{}", base.name, member.name);

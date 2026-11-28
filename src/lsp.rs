@@ -148,6 +148,7 @@ fn kind_label(k: SymKind) -> &'static str {
         SymKind::Function => "function",
         SymKind::Global => "global variable",
         SymKind::Constant => "constant",
+        SymKind::Struct => "struct",
         SymKind::Param => "parameter",
         SymKind::Local => "local variable",
         SymKind::LoopVar => "loop variable (read-only)",
@@ -158,7 +159,9 @@ fn kind_label(k: SymKind) -> &'static str {
 
 fn hover_text(d: &SymDef) -> String {
     let code = match d.kind {
-        SymKind::Function | SymKind::Builtin | SymKind::Library => d.detail.clone(),
+        SymKind::Function | SymKind::Builtin | SymKind::Library | SymKind::Struct => {
+            d.detail.clone()
+        }
         SymKind::Constant if d.detail.starts_with("const") => d.detail.clone(),
         SymKind::Constant => format!("const {} {}", d.detail, d.name),
         _ => format!("{} {}", d.detail, d.name),

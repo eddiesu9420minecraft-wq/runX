@@ -350,3 +350,32 @@ fn array_compile_errors() {
     let codes: Vec<String> = errors(&d, "nolib.rux").into_iter().map(|e| e.0).collect();
     assert_eq!(codes, ["E0203"]);
 }
+
+#[test]
+fn structs_fields_nesting_and_references() {
+    let d = dir("structs");
+    write(
+        &d,
+        "main.rux",
+        &std::fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("examples")
+                .join("structs.rux"),
+        )
+        .unwrap(),
+    );
+    assert_eq!(build_run(&d), "勇者\n5\nfalse\n30\n");
+    write(
+        &d,
+        "bad.rux",
+        "--init using io\nstruct P {\n    int x\n    int x\n}\nstruct Q {\n    nope y\n}\nstruct E {\n}\n--main\n    P p = P(1, 2)\n    P q = P(true)\n    int z = p.w\n    p.x = \"s\"\n    int n = 5\n    int m = n.x\n    io.print(p)\n    bool b = p == p\n--end\n",
+    );
+    let codes: Vec<String> = errors(&d, "bad.rux").into_iter().map(|e| e.0).collect();
+    assert_eq!(
+        codes,
+        [
+            "E0208", "E0209", "E0238", "E0238", "E0205", "E0206", "E0215", "E0206", "E0215",
+            "E0206", "E0211"
+        ]
+    );
+}

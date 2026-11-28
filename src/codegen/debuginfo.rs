@@ -29,7 +29,7 @@ use object::write::{Object, SectionId, SymbolId};
 use object::{RelocationEncoding, RelocationFlags, RelocationKind, SectionKind};
 
 use super::CompiledInfo;
-use crate::ir::IrType;
+use crate::ir::{IrStruct, IrType};
 use crate::target::{Arch, Os, Target};
 use crate::types::Elem;
 
@@ -172,6 +172,7 @@ pub(crate) fn emit(
     src: &DebugSource,
     funcs: &[FuncDebug],
     globals: &[GlobalDebug],
+    structs: &[IrStruct],
 ) -> Result<(), String> {
     // Address symbols: functions first, then globals.
     let syms: Vec<SymbolId> = funcs
@@ -180,8 +181,24 @@ pub(crate) fn emit(
         .chain(globals.iter().map(|g| g.symbol))
         .collect();
     match target.os {
-        Os::Windows => codeview(&mut product.object, target, src, funcs, globals, &syms),
-        Os::Linux | Os::MacOs => dwarf(&mut product.object, target, src, funcs, globals, &syms),
+        Os::Windows => codeview(
+            &mut product.object,
+            target,
+            src,
+            funcs,
+            globals,
+            structs,
+            &syms,
+        ),
+        Os::Linux | Os::MacOs => dwarf(
+            &mut product.object,
+            target,
+            src,
+            funcs,
+            globals,
+            structs,
+            &syms,
+        ),
     }
 }
 
@@ -220,6 +237,7 @@ fn dwarf(
     src: &DebugSource,
     funcs: &[FuncDebug],
     globals: &[GlobalDebug],
+    structs: &[IrStruct],
     syms: &[SymbolId],
 ) -> Result<(), String> {
     let e = |e: gimli::write::Error| format!("failed to write DWARF: {e}");
@@ -410,7 +428,53 @@ fn dwarf(
             .find(|(x, _)| *x == e)
             .map(|(_, p)| *p)
             .unwrap(),
+        IrType::Struct(_) => t_int, // replaced below
     };
+    // Structs: a pointer to `struct Name { fields }` (all DIEs first, so fields can
+    // refer to any struct).
+    let mut struct_dies = Vec::new();
+    for s in structs {
+        let die = dwarf.unit.add(root, dw::DW_TAG_structure_type);
+        let p = dwarf.unit.add(root, dw::DW_TAG_pointer_type);
+        let (_, size) = s.layout();
+        {
+            let d = dwarf.unit.get_mut(die);
+            d.set(
+                dw::DW_AT_name,
+                AttributeValue::String(s.name.as_bytes().to_vec()),
+            );
+            d.set(
+                dw::DW_AT_byte_size,
+                AttributeValue::Udata(size.max(8) as u64),
+            );
+        }
+        {
+            let d = dwarf.unit.get_mut(p);
+            d.set(dw::DW_AT_type, AttributeValue::UnitRef(die));
+            d.set(dw::DW_AT_byte_size, AttributeValue::Data1(8));
+        }
+        struct_dies.push((die, p));
+    }
+    let type_of = |t: IrType| match t {
+        IrType::Struct(id) => struct_dies[id as usize].1,
+        other => type_of(other),
+    };
+    for (s, (die, _)) in structs.iter().zip(&struct_dies) {
+        let (offs, _) = s.layout();
+        for ((name, ty), off) in s.fields.iter().zip(offs) {
+            let m = dwarf.unit.add(*die, dw::DW_TAG_member);
+            let d = dwarf.unit.get_mut(m);
+            d.set(
+                dw::DW_AT_name,
+                AttributeValue::String(name.as_bytes().to_vec()),
+            );
+            d.set(dw::DW_AT_type, AttributeValue::UnitRef(type_of(*ty)));
+            d.set(
+                dw::DW_AT_data_member_location,
+                AttributeValue::Udata(off as u64),
+            );
+        }
+    }
 
     for (k, g) in globals.iter().enumerate() {
         let id = dwarf.unit.add(root, dw::DW_TAG_variable);
@@ -678,6 +742,8 @@ pub fn cv_type(t: IrType) -> u32 {
         IrType::Arr(Elem::Int) => 0x1004,
         IrType::Arr(Elem::Bool) => 0x1007,
         IrType::Arr(Elem::Str) => 0x100A,
+        // Struct k: field list 0x100B + 3k, structure + 1, pointer + 2.
+        IrType::Struct(k) => 0x100D + 3 * k,
     }
 }
 
@@ -690,6 +756,7 @@ fn codeview(
     src: &DebugSource,
     funcs: &[FuncDebug],
     globals: &[GlobalDebug],
+    structs: &[IrStruct],
     syms: &[SymbolId],
 ) -> Result<(), String> {
     use sha2::Digest;
@@ -770,6 +837,36 @@ fn codeview(
         u32le(&mut p, first + 1);
         u32le(&mut p, 0x0c | (8 << 13)); // CV_PTR_64, size 8
         type_record(&mut types, LF_POINTER, &p); // first + 2
+    }
+    for (k, s) in structs.iter().enumerate() {
+        let first = 0x100B + 3 * k as u32;
+        let (offs, size) = s.layout();
+        let mut fields = Vec::new();
+        for ((fname, ty), off) in s.fields.iter().zip(offs) {
+            u16le(&mut fields, LF_MEMBER);
+            u16le(&mut fields, 3);
+            u32le(&mut fields, cv_type(*ty));
+            u16le(&mut fields, off as u16);
+            cstr(&mut fields, fname);
+            while !fields.len().is_multiple_of(4) {
+                let left = 4 - fields.len() % 4;
+                fields.push(0xF0 + left as u8);
+            }
+        }
+        type_record(&mut types, LF_FIELDLIST, &fields);
+        let mut st = Vec::new();
+        u16le(&mut st, s.fields.len() as u16);
+        u16le(&mut st, 0);
+        u32le(&mut st, first);
+        u32le(&mut st, 0);
+        u32le(&mut st, 0);
+        u16le(&mut st, size.max(8) as u16);
+        cstr(&mut st, &s.name);
+        type_record(&mut types, LF_STRUCTURE, &st);
+        let mut p = Vec::new();
+        u32le(&mut p, first + 1);
+        u32le(&mut p, 0x0c | (8 << 13));
+        type_record(&mut types, LF_POINTER, &p);
     }
 
     // .debug$S

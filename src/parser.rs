@@ -134,7 +134,10 @@ impl Parser {
                         return;
                     }
                     if self.looks_like_global()
-                        || matches!(self.peek(), TokenKind::Const | TokenKind::Extern)
+                        || matches!(
+                            self.peek(),
+                            TokenKind::Const | TokenKind::Extern | TokenKind::Struct
+                        )
                     {
                         return;
                     }
@@ -207,6 +210,7 @@ impl Parser {
             functions: Vec::new(),
             globals: Vec::new(),
             externs: Vec::new(),
+            structs: Vec::new(),
             entry: Vec::new(),
             body: Vec::new(),
             warnings: Vec::new(),
@@ -239,6 +243,16 @@ impl Parser {
                     seen_item = true;
                     self.bump();
                     self.main_block(&mut program, &mut main_span, start, false);
+                }
+                TokenKind::Struct => {
+                    seen_item = true;
+                    match self.struct_decl() {
+                        Ok(d) => program.structs.push(d),
+                        Err(e) => {
+                            self.errors.push(e);
+                            self.recover_item();
+                        }
+                    }
                 }
                 TokenKind::Extern => {
                     seen_item = true;
@@ -497,6 +511,42 @@ impl Parser {
             value,
             constant,
         })
+    }
+
+    /// `struct <Name> {` NL (`<type> <field>` NL)* `}`
+    fn struct_decl(&mut self) -> PResult<StructDecl> {
+        self.bump(); // struct
+        let name = self.ident("a struct name")?;
+        self.expect(TokenKind::LBrace, "`{`")?;
+        let mut fields = Vec::new();
+        loop {
+            self.skip_newlines();
+            match self.peek() {
+                TokenKind::RBrace => {
+                    self.bump();
+                    break;
+                }
+                TokenKind::Eof => {
+                    return Err(Diagnostic::new(
+                        "E0109",
+                        "unclosed struct: missing `}`",
+                        name.span,
+                    ));
+                }
+                _ => {
+                    let ty = self.type_name("a field type")?;
+                    let fname = self.ident("a field name")?;
+                    fields.push(Param { ty, name: fname });
+                    if !matches!(self.peek(), TokenKind::RBrace) {
+                        self.end_of_line()?;
+                    }
+                }
+            }
+        }
+        if !matches!(self.peek(), TokenKind::Eof) {
+            self.end_of_line()?;
+        }
+        Ok(StructDecl { name, fields })
     }
 
     /// `extern "<library>" <name>(<params>) -> <type>`
@@ -760,6 +810,29 @@ impl Parser {
                     k => compound(k).map(Some),
                 };
                 match (e.kind, op) {
+                    (ExprKind::Member { base, member }, Some(op)) => {
+                        self.bump();
+                        let value = self.expr()?;
+                        Stmt::FieldAssign {
+                            object: Expr {
+                                span: base.span,
+                                kind: ExprKind::Var(base.name),
+                            },
+                            field: member,
+                            op,
+                            value,
+                        }
+                    }
+                    (ExprKind::Field { base, field }, Some(op)) => {
+                        self.bump();
+                        let value = self.expr()?;
+                        Stmt::FieldAssign {
+                            object: *base,
+                            field,
+                            op,
+                            value,
+                        }
+                    }
                     (ExprKind::Index { base, index }, Some(op)) => {
                         let ExprKind::Var(name) = base.kind else {
                             return Err(Diagnostic::new(
@@ -906,20 +979,36 @@ impl Parser {
     /// A primary expression followed by any number of `[index]`.
     fn primary(&mut self) -> PResult<Expr> {
         let mut e = self.primary_base()?;
-        while *self.peek() == TokenKind::LBracket {
-            self.bump();
-            let index = self.expr()?;
-            let close = self.expect(TokenKind::RBracket, "`]`")?;
-            let span = e.span.to(close.span);
-            e = Expr {
-                kind: ExprKind::Index {
-                    base: Box::new(e),
-                    index: Box::new(index),
-                },
-                span,
-            };
+        loop {
+            match self.peek() {
+                TokenKind::LBracket => {
+                    self.bump();
+                    let index = self.expr()?;
+                    let close = self.expect(TokenKind::RBracket, "`]`")?;
+                    let span = e.span.to(close.span);
+                    e = Expr {
+                        kind: ExprKind::Index {
+                            base: Box::new(e),
+                            index: Box::new(index),
+                        },
+                        span,
+                    };
+                }
+                TokenKind::Dot => {
+                    self.bump();
+                    let field = self.ident("a field name")?;
+                    let span = e.span.to(field.span);
+                    e = Expr {
+                        kind: ExprKind::Field {
+                            base: Box::new(e),
+                            field,
+                        },
+                        span,
+                    };
+                }
+                _ => return Ok(e),
+            }
         }
-        Ok(e)
     }
 
     fn primary_base(&mut self) -> PResult<Expr> {

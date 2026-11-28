@@ -27,6 +27,8 @@ pub struct Program {
     pub globals: Vec<GlobalDecl>,
     /// `extern "<library>" <name>(<params>) -> <type>`: C functions.
     pub externs: Vec<ExternDecl>,
+    /// `struct <Name> { <type> <field> … }`
+    pub structs: Vec<StructDecl>,
     /// 執行順序：單行 `--run` 指令與 `--main` 區塊的位置，依原始碼順序排列
     pub entry: Vec<EntryItem>,
     /// `--main` … `--end` 區塊（或已淘汰的 `--run` … `--end`）的陳述句
@@ -60,6 +62,14 @@ pub struct FunctionDecl {
     pub ret: Option<Ident>,
     pub body: Vec<Stmt>,
     pub span: Span,
+}
+
+/// `struct <Name> { <type> <field> … }`: a record type (a reference, like arrays).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StructDecl {
+    pub name: Ident,
+    /// (type, field name) in declaration order.
+    pub fields: Vec<Param>,
 }
 
 /// `extern "<library or object file>" <name>(<params>) -> <type>`: a function with
@@ -105,6 +115,14 @@ pub enum Stmt {
     Assign {
         name: Ident,
         /// `Some(op)` for `+=`, `-=`, `*=`, `/=`, `%=`
+        op: Option<BinOp>,
+        value: Expr,
+    },
+    /// `<variable>.<field> = <expr>` or a compound assignment
+    FieldAssign {
+        /// The struct value (`p` in `p.x = 1`, `p.pos` in `p.pos.x = 1`).
+        object: Expr,
+        field: Ident,
         op: Option<BinOp>,
         value: Expr,
     },
@@ -156,6 +174,7 @@ impl Stmt {
             Stmt::VarDecl { ty, .. } => ty.span,
             Stmt::Assign { name, .. } => name.span,
             Stmt::IndexAssign { target, .. } => target.span,
+            Stmt::FieldAssign { object, .. } => object.span,
             Stmt::Return { span, .. }
             | Stmt::If { span, .. }
             | Stmt::While { span, .. }
@@ -253,6 +272,11 @@ pub enum ExprKind {
     },
     /// `[a, b, c]`: a new array with these elements.
     ArrayLit(Vec<Expr>),
+    /// `<expr>.<field>` after another `.` or `[ ]` (e.g. `p.pos.x`, `ps[0].x`)
+    Field {
+        base: Box<Expr>,
+        field: Ident,
+    },
     /// `<array>[<index>]`
     Index {
         base: Box<Expr>,

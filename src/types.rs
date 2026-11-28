@@ -15,6 +15,27 @@ pub enum Type {
     /// `int[]`, `bool[]`, `string[]`: a growable array (a reference: copies of an
     /// array value share the same elements).
     Array(Elem),
+    /// A `struct` (by index in the program's struct table; a reference like arrays).
+    Struct(u32),
+}
+
+thread_local! {
+    /// Struct names of the program being checked (for messages).
+    static STRUCT_NAMES: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Set the struct names that `Type::Struct` displays as.
+pub fn set_struct_names(names: Vec<String>) {
+    STRUCT_NAMES.with(|n| *n.borrow_mut() = names);
+}
+
+fn struct_name(id: u32) -> String {
+    STRUCT_NAMES.with(|n| {
+        n.borrow()
+            .get(id as usize)
+            .cloned()
+            .unwrap_or_else(|| format!("struct#{id}"))
+    })
 }
 
 /// Element type of an array.
@@ -53,7 +74,11 @@ impl Type {
 
 impl fmt::Display for Type {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Type::Struct(id) = self {
+            return f.write_str(&struct_name(*id));
+        }
         f.write_str(match self {
+            Type::Struct(_) => unreachable!(),
             Type::Int => "int",
             Type::Bool => "bool",
             Type::Str => "string",

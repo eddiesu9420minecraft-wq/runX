@@ -32,6 +32,28 @@ pub enum IrType {
     Str,
     /// An array: a pointer to its header `{ len, cap, data }` on the heap.
     Arr(Elem),
+    /// A struct: a pointer to its fields on the heap (index into `IrModule::structs`).
+    Struct(u32),
+}
+
+/// Layout of a struct: fields in order, each 8 bytes (a string 16).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IrStruct {
+    pub name: String,
+    pub fields: Vec<(String, IrType)>,
+}
+
+impl IrStruct {
+    /// Byte offset of each field, and the total size.
+    pub fn layout(&self) -> (Vec<i32>, i64) {
+        let mut offs = Vec::new();
+        let mut at = 0i32;
+        for (_, t) in &self.fields {
+            offs.push(at);
+            at += if *t == IrType::Str { 16 } else { 8 };
+        }
+        (offs, at as i64)
+    }
 }
 
 impl IrType {
@@ -190,6 +212,24 @@ pub enum Inst {
         inclusive: bool,
         body: Vec<Inst>,
     },
+    /// A new struct `sid` with these field values.
+    StructNew {
+        dst: VReg,
+        sid: u32,
+        fields: Vec<VReg>,
+    },
+    FieldGet {
+        dst: VReg,
+        sid: u32,
+        base: VReg,
+        field: usize,
+    },
+    FieldSet {
+        sid: u32,
+        base: VReg,
+        field: usize,
+        value: VReg,
+    },
     /// A new array holding `items`.
     ArrayNew {
         dst: VReg,
@@ -342,6 +382,8 @@ pub struct IrFunction {
 pub struct IrModule {
     /// 字串常數表（UTF-8 位元組）
     pub strings: Vec<Vec<u8>>,
+    /// Struct layouts (index = `IrType::Struct`).
+    pub structs: Vec<IrStruct>,
     /// 全域變數（已移除從未被讀取的全域變數）
     pub globals: Vec<IrGlobal>,
     /// 自訂函數（已移除未被使用的函數）
@@ -375,6 +417,7 @@ fn ir_type(t: Type) -> Option<IrType> {
         Type::Str => Some(IrType::Str),
         Type::Void => None,
         Type::Array(e) => Some(IrType::Arr(e)),
+        Type::Struct(id) => Some(IrType::Struct(id)),
     }
 }
 
@@ -514,6 +557,30 @@ impl FnLowerer<'_> {
                     args,
                 });
                 dst
+            }
+            TExprKind::StructNew { id, fields } => {
+                let fields: Vec<VReg> = fields.iter().map(|f| self.value(f)).collect();
+                let dst = self.vreg(IrType::Struct(*id));
+                self.emit(Inst::StructNew {
+                    dst,
+                    sid: *id,
+                    fields,
+                });
+                Some(dst)
+            }
+            TExprKind::Field { base, field } => {
+                let Type::Struct(sid) = base.ty else {
+                    unreachable!()
+                };
+                let b = self.value(base);
+                let dst = self.vreg(ir_type(e.ty).expect("fields have values"));
+                self.emit(Inst::FieldGet {
+                    dst,
+                    sid,
+                    base: b,
+                    field: *field,
+                });
+                Some(dst)
             }
             TExprKind::ArrayLit { elem, items } => {
                 let items: Vec<VReg> = items.iter().map(|i| self.value(i)).collect();
@@ -730,6 +797,51 @@ impl FnLowerer<'_> {
             }
             TStmt::Expr(e) => {
                 self.expr(e);
+            }
+            TStmt::FieldStore {
+                object,
+                field,
+                op,
+                value,
+            } => {
+                let Type::Struct(sid) = object.ty else {
+                    unreachable!()
+                };
+                let base = self.value(object);
+                let v = self.value(value);
+                let value = match op {
+                    None => v,
+                    Some(op) => {
+                        let old = self.vreg(IrType::I64);
+                        self.emit(Inst::FieldGet {
+                            dst: old,
+                            sid,
+                            base,
+                            field: *field,
+                        });
+                        let dst = self.vreg(IrType::I64);
+                        let op = match op {
+                            BinOp::Add => IrBinOp::Add,
+                            BinOp::Sub => IrBinOp::Sub,
+                            BinOp::Mul => IrBinOp::Mul,
+                            BinOp::Div => IrBinOp::Div,
+                            _ => IrBinOp::Rem,
+                        };
+                        self.emit(Inst::Bin {
+                            dst,
+                            op,
+                            lhs: old,
+                            rhs: v,
+                        });
+                        dst
+                    }
+                };
+                self.emit(Inst::FieldSet {
+                    sid,
+                    base,
+                    field: *field,
+                    value,
+                });
             }
             TStmt::IndexStore {
                 array,
@@ -1012,6 +1124,18 @@ pub fn lower(p: &TypedProgram) -> IrModule {
     }
 
     IrModule {
+        structs: p
+            .structs
+            .iter()
+            .map(|s| IrStruct {
+                name: s.name.clone(),
+                fields: s
+                    .fields
+                    .iter()
+                    .map(|(n, t)| (n.clone(), ir_type(*t).expect("fields have values")))
+                    .collect(),
+            })
+            .collect(),
         strings,
         globals,
         functions,
@@ -1037,6 +1161,7 @@ impl fmt::Display for IrType {
             IrType::Arr(Elem::Int) => "i64[]",
             IrType::Arr(Elem::Bool) => "bool[]",
             IrType::Arr(Elem::Str) => "str[]",
+            IrType::Struct(_) => "struct",
         })
     }
 }
@@ -1145,6 +1270,37 @@ fn fmt_body(
                 fmt_body(f, m, vregs, body, depth + 1)?;
                 writeln!(f, "{pad}}}")?;
             }
+            Inst::StructNew { dst, sid, fields } => {
+                let fs: Vec<String> = fields.iter().map(|v| v.to_string()).collect();
+                writeln!(
+                    f,
+                    "{dst}: {} = new {}({})",
+                    m.structs[*sid as usize].name,
+                    m.structs[*sid as usize].name,
+                    fs.join(", ")
+                )?
+            }
+            Inst::FieldGet {
+                dst,
+                sid,
+                base,
+                field,
+            } => writeln!(
+                f,
+                "{dst}: {} = {base}.{}",
+                t(dst),
+                m.structs[*sid as usize].fields[*field].0
+            )?,
+            Inst::FieldSet {
+                sid,
+                base,
+                field,
+                value,
+            } => writeln!(
+                f,
+                "{base}.{} = {value}",
+                m.structs[*sid as usize].fields[*field].0
+            )?,
             Inst::ArrayNew { dst, items, .. } => {
                 let items: Vec<String> = items.iter().map(|i| i.to_string()).collect();
                 writeln!(f, "{dst}: {} = array.new [{}]", t(dst), items.join(", "))?

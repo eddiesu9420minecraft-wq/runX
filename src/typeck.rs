@@ -13,6 +13,7 @@ use std::collections::HashMap;
 
 use crate::ast::{
     BinOp, EntryItem, Expr, ExprKind, ExternDecl, FunctionDecl, GlobalDecl, Ident, Program, Stmt,
+    StructDecl,
 };
 use crate::diagnostic::{Diagnostic, Span};
 use crate::stdlib::{self, Builtin, Param};
@@ -40,8 +41,17 @@ pub struct TGlobal {
     pub init: Const,
 }
 
+/// A struct type: its fields in order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TStruct {
+    pub name: String,
+    pub fields: Vec<(String, Type)>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TypedProgram {
+    /// Struct types (index = `Type::Struct`).
+    pub structs: Vec<TStruct>,
     /// 自訂函數（索引即 `TExprKind::FnCall::func`）
     pub functions: Vec<TFunction>,
     /// 全域變數（索引即 `TExprKind::Global` / `Place::Global`）
@@ -94,6 +104,13 @@ pub enum TStmt {
     },
     Assign {
         place: Place,
+        value: TExpr,
+    },
+    /// `object.field = value` / `op=` (the object is evaluated once)
+    FieldStore {
+        object: TExpr,
+        field: usize,
+        op: Option<BinOp>,
         value: TExpr,
     },
     /// `array[index] = value`, or `array[index] op= value` (index evaluated once)
@@ -153,6 +170,8 @@ pub enum SymKind {
     Global,
     /// A `const` (global or local).
     Constant,
+    /// A `struct` type.
+    Struct,
     Param,
     Local,
     /// A `for` loop variable (read-only).
@@ -272,6 +291,16 @@ pub enum TExprKind {
         elem: Elem,
         items: Vec<TExpr>,
     },
+    /// `Name(a, b)`: a new struct value.
+    StructNew {
+        id: u32,
+        fields: Vec<TExpr>,
+    },
+    /// `value.field` (field by index)
+    Field {
+        base: Box<TExpr>,
+        field: usize,
+    },
     /// `array[index]` (bounds-checked at run time)
     Index {
         base: Box<TExpr>,
@@ -320,6 +349,8 @@ pub fn const_eval(e: &TExpr, globals: &[Const]) -> Result<Const, ConstError> {
         | TExprKind::Call { .. }
         | TExprKind::FnCall { .. }
         | TExprKind::ArrayLit { .. }
+        | TExprKind::StructNew { .. }
+        | TExprKind::Field { .. }
         | TExprKind::Index { .. } => {
             return Err(NotConstant);
         }
@@ -440,6 +471,10 @@ struct Checker {
     unit_imports: Vec<HashMap<String, usize>>,
     /// Per unit: loaded standard libraries.
     unit_loaded: Vec<Vec<String>>,
+    structs: Vec<TStruct>,
+    /// Struct name key → index.
+    struct_index: HashMap<String, u32>,
+    struct_defs: Vec<usize>,
 }
 
 /// 不能拿來當函數名稱的保留字。
@@ -502,6 +537,9 @@ impl Checker {
         match name {
             "int" => Some(Type::Int),
             "bool" => Some(Type::Bool),
+            n if self.struct_index.contains_key(&self.key(n)) => {
+                Some(Type::Struct(self.struct_index[&self.key(n)]))
+            }
             n if n.ends_with("[]") => {
                 let elem = self.resolve_type(&n[..n.len() - 2], span)?;
                 match Elem::of(elem) {
@@ -805,6 +843,24 @@ impl Checker {
     }
 
     fn fn_call(&mut self, function: &Ident, args: &[Expr], span: Span) -> Option<TExpr> {
+        if !self.fn_index.contains_key(&self.key(&function.name))
+            && let Some(&sid) = self.struct_index.get(&self.key(&function.name))
+        {
+            // `Point(1, 2)`: construct a struct, fields in declaration order.
+            let d = self.struct_defs[sid as usize];
+            self.add_ref(function.span, d);
+            let params: Vec<Param> = self.structs[sid as usize]
+                .fields
+                .iter()
+                .map(|(_, t)| Param::Exact(*t))
+                .collect();
+            let what = format!("struct `{}`", function.name);
+            let fields = self.check_args(&what, &params, args, span)?;
+            return Some(TExpr {
+                kind: TExprKind::StructNew { id: sid, fields },
+                ty: Type::Struct(sid),
+            });
+        }
         if let Some(&id) = self.fn_index.get(&self.key(&function.name)) {
             let d = self.fn_defs[id];
             self.add_ref(function.span, d);
@@ -1183,6 +1239,16 @@ impl Checker {
                     ty,
                 })
             }
+            ExprKind::Field { base, field } => {
+                let object = self.value(base)?;
+                self.field_of(object, field)
+            }
+            ExprKind::Member { base, member } if self.lookup(&base.name).is_some() => {
+                let place = self.lookup(&base.name).unwrap();
+                self.ref_place(place, base.span);
+                let object = self.place_expr(place);
+                self.field_of(object, member)
+            }
             ExprKind::Member { base, member } => {
                 let Some(m) = self.module_alias(&base.name) else {
                     self.err_help(
@@ -1458,6 +1524,65 @@ impl Checker {
                 }
                 Some(TStmt::Let {
                     local: id,
+                    value: v,
+                })
+            }
+            Stmt::FieldAssign {
+                object,
+                field,
+                op,
+                value,
+            } => {
+                let v = self.value(value);
+                let object = self.value(object)?;
+                let Type::Struct(sid) = object.ty else {
+                    self.err(
+                        "E0215",
+                        format!("a value of type `{}` has no fields", object.ty),
+                        field.span,
+                    );
+                    return None;
+                };
+                let Some(fi) = self.structs[sid as usize]
+                    .fields
+                    .iter()
+                    .position(|(n, _)| *n == field.name)
+                else {
+                    self.err(
+                        "E0215",
+                        format!("struct `{}` has no field `{}`", object.ty, field.name),
+                        field.span,
+                    );
+                    return None;
+                };
+                let want = self.structs[sid as usize].fields[fi].1;
+                let v = v?;
+                match op {
+                    None if v.ty != want => {
+                        self.err(
+                            "E0206",
+                            format!(
+                                "mismatched types: field `{}` is `{want}`, found `{}`",
+                                field.name, v.ty
+                            ),
+                            value.span,
+                        );
+                        return None;
+                    }
+                    Some(op) if want != Type::Int || v.ty != Type::Int => {
+                        self.err(
+                            "E0211",
+                            format!("`{}=` needs `int` on both sides", op.symbol()),
+                            value.span,
+                        );
+                        return None;
+                    }
+                    _ => {}
+                }
+                Some(TStmt::FieldStore {
+                    object,
+                    field: fi,
+                    op: *op,
                     value: v,
                 })
             }
@@ -1932,6 +2057,113 @@ impl Checker {
         }
     }
 
+    /// `object.field` for a struct-typed `object`.
+    fn field_of(&mut self, object: TExpr, member: &Ident) -> Option<TExpr> {
+        let Type::Struct(sid) = object.ty else {
+            self.err(
+                "E0215",
+                format!("a value of type `{}` has no fields", object.ty),
+                member.span,
+            );
+            return None;
+        };
+        let Some(field) = self.structs[sid as usize]
+            .fields
+            .iter()
+            .position(|(n, _)| *n == member.name)
+        else {
+            let names: Vec<&str> = self.structs[sid as usize]
+                .fields
+                .iter()
+                .map(|(n, _)| n.as_str())
+                .collect();
+            self.err_help(
+                "E0215",
+                format!("struct `{}` has no field `{}`", object.ty, member.name),
+                member.span,
+                format!("its fields are: {}", backticked(&names)),
+            );
+            return None;
+        };
+        let ty = self.structs[sid as usize].fields[field].1;
+        Some(TExpr {
+            kind: TExprKind::Field {
+                base: Box::new(object),
+                field,
+            },
+            ty,
+        })
+    }
+
+    /// Register the name of a struct (fields are resolved by [`Self::define_struct`]).
+    fn declare_struct(&mut self, s: &StructDecl) {
+        let key = self.key(&s.name.name);
+        if self.struct_index.contains_key(&key)
+            || RESERVED.contains(&s.name.name.as_str())
+            || stdlib::LIBRARIES.contains(&s.name.name.as_str())
+        {
+            self.err(
+                "E0213",
+                format!(
+                    "`{}` is already defined (or reserved) and cannot name a struct",
+                    s.name.name
+                ),
+                s.name.span,
+            );
+            return;
+        }
+        let id = self.structs.len() as u32;
+        self.structs.push(TStruct {
+            name: self.shown_name(&s.name.name),
+            fields: Vec::new(),
+        });
+        self.struct_index.insert(key, id);
+        let d = self.add_def(
+            &s.name.name,
+            SymKind::Struct,
+            Some(s.name.span),
+            String::new(),
+        );
+        self.struct_defs.push(d);
+    }
+
+    fn define_struct(&mut self, s: &StructDecl) {
+        let Some(&id) = self.struct_index.get(&self.key(&s.name.name)) else {
+            return;
+        };
+        if !self.structs[id as usize].fields.is_empty() {
+            return; // a duplicate declaration (already reported)
+        }
+        let mut fields = Vec::new();
+        for f in &s.fields {
+            if fields
+                .iter()
+                .any(|(n, _): &(String, Type)| *n == f.name.name)
+            {
+                self.err(
+                    "E0208",
+                    format!("field `{}` is declared more than once", f.name.name),
+                    f.name.span,
+                );
+                continue;
+            }
+            if let Some(t) = self.resolve_type(&f.ty.name, f.ty.span) {
+                fields.push((f.name.name.clone(), t));
+            }
+        }
+        if fields.is_empty() {
+            self.err(
+                "E0238",
+                format!("struct `{}` has no fields", s.name.name),
+                s.name.span,
+            );
+        }
+        let shown: Vec<String> = fields.iter().map(|(n, t)| format!("{t} {n}")).collect();
+        let d = self.struct_defs[id as usize];
+        self.index.defs[d].detail = format!("struct {} {{ {} }}", s.name.name, shown.join(", "));
+        self.structs[id as usize].fields = fields;
+    }
+
     /// Declare a C function (`extern`): a signature, no body. Returns its TFunction.
     fn declare_extern(&mut self, e: &ExternDecl) -> TFunction {
         let name = &e.name.name;
@@ -2118,6 +2350,9 @@ pub fn check_units(
         unit_names: units.iter().map(|u| u.name.clone()).collect(),
         unit_imports: units.iter().map(|u| u.imports.clone()).collect(),
         unit_loaded: vec![Vec::new(); units.len()],
+        structs: Vec::new(),
+        struct_index: HashMap::new(),
+        struct_defs: Vec::new(),
         loaded: Vec::new(),
         sigs: Vec::new(),
         fn_index: HashMap::new(),
@@ -2170,6 +2405,22 @@ pub fn check_units(
         c.unit_loaded[ui] = std::mem::take(&mut c.loaded);
     }
 
+    // Struct types first (function signatures use them): names, then fields.
+    for (ui, u) in units.iter().enumerate() {
+        c.unit = ui;
+        c.loaded = c.unit_loaded[ui].clone();
+        for s in &u.program.structs {
+            c.declare_struct(s);
+        }
+    }
+    crate::types::set_struct_names(c.structs.iter().map(|s| s.name.clone()).collect());
+    for (ui, u) in units.iter().enumerate() {
+        c.unit = ui;
+        c.loaded = c.unit_loaded[ui].clone();
+        for s in &u.program.structs {
+            c.define_struct(s);
+        }
+    }
     // Functions of every unit (forward references and calls between modules).
     let mut decls: Vec<(usize, &FunctionDecl)> = Vec::new();
     for (ui, u) in units.iter().enumerate() {
@@ -2244,6 +2495,7 @@ pub fn check_units(
     let index = std::mem::take(&mut c.index);
     let result = if c.errors.is_empty() {
         Ok(TypedProgram {
+            structs: std::mem::take(&mut c.structs),
             functions,
             globals: c.globals,
             locals: c.frame.locals,

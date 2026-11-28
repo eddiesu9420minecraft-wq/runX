@@ -27,6 +27,8 @@ pub enum TokenKind {
     Const,
     /// `extern`
     Extern,
+    /// `struct`
+    Struct,
     True,
     False,
     Ident(String),
@@ -98,6 +100,7 @@ impl TokenKind {
             TokenKind::Continue => "`continue`".into(),
             TokenKind::Const => "`const`".into(),
             TokenKind::Extern => "`extern`".into(),
+            TokenKind::Struct => "`struct`".into(),
             TokenKind::True => "`true`".into(),
             TokenKind::False => "`false`".into(),
             TokenKind::Percent => "`%`".into(),
@@ -229,6 +232,7 @@ impl<'a> Lexer<'a> {
                         "continue" => TokenKind::Continue,
                         "const" => TokenKind::Const,
                         "extern" => TokenKind::Extern,
+                        "struct" => TokenKind::Struct,
                         "true" => TokenKind::True,
                         "false" => TokenKind::False,
                         _ => TokenKind::Ident(word),

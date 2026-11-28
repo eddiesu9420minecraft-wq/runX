@@ -1,0 +1,39 @@
+--init using io
+--init using string
+--init using array
+
+struct Point {
+    int x
+    int y
+}
+
+struct Player {
+    string name
+    Point pos
+    bool alive
+    int[] scores
+}
+
+move(Player p, int dx) {
+    p.pos.x += dx
+}
+
+total(Player p) -> int {
+    int t = 0
+    for i in 0..array.len(p.scores) {
+        t += p.scores[i]
+    }
+    return t
+}
+
+--main
+    Point origin = Point(0, 0)
+    Player hero = Player("勇者", origin, true, [10, 20])
+    Point pp = hero.pos
+    pp.x += 5
+    hero.alive = false
+    io.print(hero.name)
+    io.print(origin.x)
+    io.print(hero.alive)
+    io.print(total(hero))
+--end

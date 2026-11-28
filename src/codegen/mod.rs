@@ -235,7 +235,7 @@ fn flat(t: IrType) -> &'static [types::Type] {
         IrType::I64 => &[types::I64],
         IrType::Bool => &[types::I8],
         IrType::Str => &[types::I64, types::I64],
-        IrType::Arr(_) => &[types::I64],
+        IrType::Arr(_) | IrType::Struct(_) => &[types::I64],
     }
 }
 
@@ -567,6 +567,51 @@ impl FnState<'_> {
             Inst::StoreLocal { local, src } => {
                 let vals = self.regs[src].clone();
                 self.store_local(b, *local, &vals);
+            }
+            Inst::StructNew { dst, sid, fields } => {
+                let st = &self.cx.ir.structs[*sid as usize];
+                let (offs, size) = st.layout();
+                let size = b.ins().iconst(i64t, size.max(8));
+                let p = self.alloc(b, m, size);
+                for (k, f) in fields.iter().enumerate() {
+                    for (w, v) in self.regs[f].clone().into_iter().enumerate() {
+                        b.ins()
+                            .store(runtime::flags(), v, p, offs[k] + 8 * w as i32);
+                    }
+                }
+                self.regs.insert(*dst, vec![p]);
+            }
+            Inst::FieldGet {
+                dst,
+                sid,
+                base,
+                field,
+            } => {
+                let st = &self.cx.ir.structs[*sid as usize];
+                let (offs, _) = st.layout();
+                let p = self.val(base);
+                let vals = flat(st.fields[*field].1)
+                    .iter()
+                    .enumerate()
+                    .map(|(w, ty)| {
+                        b.ins()
+                            .load(*ty, runtime::flags(), p, offs[*field] + 8 * w as i32)
+                    })
+                    .collect();
+                self.regs.insert(*dst, vals);
+            }
+            Inst::FieldSet {
+                sid,
+                base,
+                field,
+                value,
+            } => {
+                let (offs, _) = self.cx.ir.structs[*sid as usize].layout();
+                let p = self.val(base);
+                for (w, v) in self.regs[value].clone().into_iter().enumerate() {
+                    b.ins()
+                        .store(runtime::flags(), v, p, offs[*field] + 8 * w as i32);
+                }
             }
             Inst::ArrayNew { dst, elem, items } => {
                 let n = b.ins().iconst(i64t, items.len() as i64);
@@ -988,7 +1033,8 @@ impl Uses {
                 Inst::StrEq { .. } => u.str_eq = true,
                 Inst::Shell { .. } => u.shell = true,
                 Inst::ExitOnFailure { .. } => u.exit_on_failure = true,
-                Inst::ArrayNew { .. }
+                Inst::StructNew { .. }
+                | Inst::ArrayNew { .. }
                 | Inst::ArrayFill { .. }
                 | Inst::ArrayGet { .. }
                 | Inst::ArraySet { .. }
@@ -1265,7 +1311,7 @@ pub fn compile_object_with(
                 symbol: product.data_symbol(*id),
             })
             .collect();
-        debuginfo::emit(&mut product, target, src, &fdebug, &gdebug)?;
+        debuginfo::emit(&mut product, target, src, &fdebug, &gdebug, &ir.structs)?;
     }
     product
         .emit()
