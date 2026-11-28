@@ -18,7 +18,9 @@ use std::fmt;
 
 use crate::ast::BinOp;
 use crate::stdlib::Builtin;
-use crate::typeck::{Const, Place, TExpr, TExprKind, TFunction, TStmt, TypedProgram, const_eval};
+use crate::typeck::{
+    Const, ExternSym, Place, TExpr, TExprKind, TFunction, TStmt, TypedProgram, const_eval,
+};
 use crate::types::Type;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -282,6 +284,8 @@ pub struct IrFunction {
     pub body: Vec<Inst>,
     /// Source line of the declaration.
     pub line: u32,
+    /// `extern`: a C function linked from outside (no body).
+    pub external: Option<ExternSym>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -719,7 +723,10 @@ fn lower_function(
     };
     l.stmts(&f.body);
     // void 函數結尾補上隱含的 return（有回傳值的函數已由型別檢查保證每條路徑都有 return）。
-    if f.ret == Type::Void && !matches!(l.body.last(), Some(Inst::Ret { .. })) {
+    if f.external.is_none()
+        && f.ret == Type::Void
+        && !matches!(l.body.last(), Some(Inst::Ret { .. }))
+    {
         l.emit(Inst::Ret { src: None });
     }
     IrFunction {
@@ -735,6 +742,7 @@ fn lower_function(
         vregs: l.vregs,
         body: l.body,
         line: f.line,
+        external: f.external.clone(),
     }
 }
 
@@ -998,6 +1006,17 @@ impl fmt::Display for IrModule {
                 .map(|(i, t)| format!("local.{i}: {t}"))
                 .collect();
             let ret = func.ret.map(|r| format!(" -> {r}")).unwrap_or_default();
+            if let Some(x) = &func.external {
+                writeln!(
+                    f,
+                    "extern \"{}\" fn {}({}){ret}  // symbol {}",
+                    x.library,
+                    func.name,
+                    params.join(", "),
+                    x.symbol
+                )?;
+                continue;
+            }
             writeln!(f, "fn {}({}){ret} {{", func.name, params.join(", "))?;
             for (i, t) in func.locals.iter().enumerate().skip(func.params.len()) {
                 writeln!(f, "  local.{i}: {t}")?;

@@ -25,6 +25,8 @@ pub struct Program {
     pub functions: Vec<FunctionDecl>,
     /// Module-level (global) variables, in source order.
     pub globals: Vec<GlobalDecl>,
+    /// `extern "<library>" <name>(<params>) -> <type>`: C functions.
+    pub externs: Vec<ExternDecl>,
     /// 執行順序：單行 `--run` 指令與 `--main` 區塊的位置，依原始碼順序排列
     pub entry: Vec<EntryItem>,
     /// `--main` … `--end` 區塊（或已淘汰的 `--run` … `--end`）的陳述句
@@ -58,6 +60,19 @@ pub struct FunctionDecl {
     pub ret: Option<Ident>,
     pub body: Vec<Stmt>,
     pub span: Span,
+}
+
+/// `extern "<library or object file>" <name>(<params>) -> <type>`: a function with
+/// the C calling convention, implemented outside runX.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExternDecl {
+    /// `"kernel32"`, `"m"` (a library) or `"native/add.o"` (an object or archive file).
+    pub library: String,
+    pub library_span: Span,
+    /// The C symbol name (also the runX name).
+    pub name: Ident,
+    pub params: Vec<Param>,
+    pub ret: Option<Ident>,
 }
 
 /// `<type> <name> = <constant expression>` at the top level.

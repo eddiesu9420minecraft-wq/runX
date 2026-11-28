@@ -364,7 +364,10 @@ fn build_errors_fail_the_launch() {
     let dir = project("broken");
     std::fs::write(dir.join("main.rux"), "--main\n    int x = true\n--end\n").unwrap();
     let mut d = Dap::start();
-    d.request("initialize", json!({ "adapterID": "runx", "pathFormat": "path" }));
+    d.request(
+        "initialize",
+        json!({ "adapterID": "runx", "pathFormat": "path" }),
+    );
     let s = d.send("launch", json!({ "program": dir.to_string_lossy() }));
     let mut console = String::new();
     loop {

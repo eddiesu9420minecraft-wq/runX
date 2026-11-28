@@ -12,7 +12,7 @@
 use std::collections::HashMap;
 
 use crate::ast::{
-    BinOp, EntryItem, Expr, ExprKind, FunctionDecl, GlobalDecl, Ident, Program, Stmt,
+    BinOp, EntryItem, Expr, ExprKind, ExternDecl, FunctionDecl, GlobalDecl, Ident, Program, Stmt,
 };
 use crate::diagnostic::{Diagnostic, Span};
 use crate::stdlib::{self, Builtin, Param};
@@ -63,6 +63,19 @@ pub struct TFunction {
     pub body: Vec<TStmt>,
     /// Source line of the declaration (for debug information).
     pub line: u32,
+    /// `extern`: implemented outside runX (no body).
+    pub external: Option<ExternSym>,
+}
+
+/// A C function declared with `extern`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExternSym {
+    /// The symbol to link against.
+    pub symbol: String,
+    /// `"kernel32"`, `"m"`, or an object / archive path relative to `file`.
+    pub library: String,
+    /// The source file of the declaration (`Span::file`).
+    pub file: u16,
 }
 
 /// Where an assignment stores its value.
@@ -1624,6 +1637,65 @@ impl Checker {
             locals,
             body,
             line: f.name.span.line,
+            external: None,
+        }
+    }
+
+    /// Declare a C function (`extern`): a signature, no body. Returns its TFunction.
+    fn declare_extern(&mut self, e: &ExternDecl) -> TFunction {
+        let name = &e.name.name;
+        if !name
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        {
+            self.err_help(
+                "E0235",
+                format!("`{name}` is not a valid C symbol name"),
+                e.name.span,
+                "C symbols use ASCII letters, digits and `_`",
+            );
+        }
+        if e.library.trim().is_empty() {
+            self.err(
+                "E0235",
+                "the library of an `extern` function must not be empty",
+                e.library_span,
+            );
+        }
+        let decl = FunctionDecl {
+            name: e.name.clone(),
+            params: e.params.clone(),
+            ret: e.ret.clone(),
+            body: Vec::new(),
+            span: e.name.span,
+        };
+        let id = self.sigs.len();
+        self.declare_function(&decl);
+        if self.sigs[id].ret == Type::Str {
+            self.err_help(
+                "E0236",
+                format!("extern function `{name}` cannot return `string`"),
+                e.ret.as_ref().map(|r| r.span).unwrap_or(e.name.span),
+                "runX cannot know who owns a C string; return an `int` length or a `bool` instead",
+            );
+        }
+        if let Some(d) = self.index.defs.get_mut(self.fn_defs[id]) {
+            d.detail = format!("extern \"{}\" {}", e.library, d.detail);
+        }
+        TFunction {
+            name: self.sigs[id].name.clone(),
+            params: self.sigs[id].params.clone(),
+            ret: self.sigs[id].ret,
+            locals: Vec::new(),
+            body: Vec::new(),
+            line: e.name.span.line,
+            external: Some(ExternSym {
+                symbol: name.clone(),
+                library: e.library.clone(),
+                file: e.name.span.file,
+            }),
         }
     }
 
@@ -1826,7 +1898,16 @@ pub fn check_units(
             c.declare_global(g);
         }
     }
-    let functions: Vec<TFunction> = decls
+    // C functions: declared after every runX function, so they come last.
+    let mut externs: Vec<TFunction> = Vec::new();
+    for (ui, u) in units.iter().enumerate() {
+        c.unit = ui;
+        c.loaded = c.unit_loaded[ui].clone();
+        for e in &u.program.externs {
+            externs.push(c.declare_extern(e));
+        }
+    }
+    let mut functions: Vec<TFunction> = decls
         .iter()
         .enumerate()
         .map(|(id, (ui, f))| {
@@ -1835,6 +1916,7 @@ pub fn check_units(
             c.define_function(id, f)
         })
         .collect();
+    functions.extend(externs);
 
     // The entry point (`--main` locals) has its own frame.
     c.unit = 0;

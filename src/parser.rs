@@ -133,7 +133,9 @@ impl Parser {
                     ) {
                         return;
                     }
-                    if self.looks_like_global() || *self.peek() == TokenKind::Const {
+                    if self.looks_like_global()
+                        || matches!(self.peek(), TokenKind::Const | TokenKind::Extern)
+                    {
                         return;
                     }
                     // 函數宣告：IDENT 後面接 `(`、`->` 或 `{`
@@ -188,6 +190,7 @@ impl Parser {
             inits: Vec::new(),
             functions: Vec::new(),
             globals: Vec::new(),
+            externs: Vec::new(),
             entry: Vec::new(),
             body: Vec::new(),
             warnings: Vec::new(),
@@ -220,6 +223,16 @@ impl Parser {
                     seen_item = true;
                     self.bump();
                     self.main_block(&mut program, &mut main_span, start, false);
+                }
+                TokenKind::Extern => {
+                    seen_item = true;
+                    match self.extern_decl() {
+                        Ok(e) => program.externs.push(e),
+                        Err(e) => {
+                            self.errors.push(e);
+                            self.recover_item();
+                        }
+                    }
                 }
                 TokenKind::Run => {
                     seen_item = true;
@@ -467,6 +480,49 @@ impl Parser {
             name,
             value,
             constant,
+        })
+    }
+
+    /// `extern "<library>" <name>(<params>) -> <type>`
+    fn extern_decl(&mut self) -> PResult<ExternDecl> {
+        self.bump(); // extern
+        let (library, library_span) = match self.peek().clone() {
+            TokenKind::Str(s) => (s, self.bump().span),
+            _ => {
+                return Err(self.unexpected("a library or object file name in quotes").with_help(
+                    "e.g. `extern \"kernel32\" GetTickCount64() -> int` or `extern \"native/add.o\" add(int a, int b) -> int`",
+                ));
+            }
+        };
+        let name = self.ident("a C function name")?;
+        self.expect(TokenKind::LParen, "`(`")?;
+        let mut params = Vec::new();
+        if *self.peek() != TokenKind::RParen {
+            loop {
+                let ty = self.ident("a parameter type")?;
+                let pname = self.ident("a parameter name")?;
+                params.push(Param { ty, name: pname });
+                if *self.peek() == TokenKind::Comma {
+                    self.bump();
+                } else {
+                    break;
+                }
+            }
+        }
+        self.expect(TokenKind::RParen, "`)` or `,`")?;
+        let ret = if *self.peek() == TokenKind::Arrow {
+            self.bump();
+            Some(self.ident("a return type")?)
+        } else {
+            None
+        };
+        self.end_of_line()?;
+        Ok(ExternDecl {
+            library,
+            library_span,
+            name,
+            params,
+            ret,
         })
     }
 

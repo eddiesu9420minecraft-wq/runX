@@ -183,3 +183,95 @@ fn module_cycles_load_each_file_once() {
     );
     assert_eq!(build_run(&d), "true\nfalse\n");
 }
+
+/// Compile `native.c` in `d` to an object file with the platform's C compiler.
+/// Returns the object file name, or None (with a note) when no compiler exists.
+fn c_object(d: &Path) -> Option<String> {
+    if cfg!(windows) {
+        let mut cl = find_msvc_tools::find("x86_64", "cl.exe")?;
+        let o = cl
+            .args(["/nologo", "/c", "/O2", "/GS-", "native.c"])
+            .current_dir(d)
+            .output()
+            .ok()?;
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stdout));
+        Some("native.obj".into())
+    } else {
+        let o = Command::new("cc")
+            .args([
+                "-c",
+                "-O2",
+                "-fno-stack-protector",
+                "native.c",
+                "-o",
+                "native.o",
+            ])
+            .current_dir(d)
+            .output()
+            .ok()?;
+        assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+        Some("native.o".into())
+    }
+}
+
+#[test]
+fn extern_c_functions_from_an_object_file() {
+    let d = dir("extern-c");
+    write(
+        &d,
+        "native.c",
+        "long long add3(long long a, long long b, long long c) { return a + b + c; }\nlong long c_strlen(const char *s) { long long n = 0; while (s[n]) n++; return n; }\n_Bool is_even(long long n) { return n % 2 == 0; }\nlong long pick(_Bool flag, long long a, long long b) { return flag ? a : b; }\n",
+    );
+    let Some(obj) = c_object(&d) else {
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "CI runners have a C compiler"
+        );
+        eprintln!("SKIPPED: no C compiler on this machine");
+        return;
+    };
+    write(
+        &d,
+        "main.rux",
+        &format!(
+            "--init using io\n--init using string\nextern \"{obj}\" add3(int a, int b, int c) -> int\nextern \"{obj}\" c_strlen(string s) -> int\nextern \"{obj}\" is_even(int n) -> bool\nextern \"{obj}\" pick(bool flag, int a, int b) -> int\n\n--main\n    io.print(add3(1, 2, 39))\n    io.print(c_strlen(\"héllo\"))\n    io.print(is_even(10))\n    io.print(is_even(7))\n    io.print(pick(true, 5, 6) + pick(false, 50, 60))\n--end\n"
+        ),
+    );
+    assert_eq!(build_run(&d), "42\n6\ntrue\nfalse\n65\n");
+}
+
+#[cfg(windows)]
+#[test]
+fn extern_system_library_function() {
+    let d = dir("extern-kernel32");
+    write(
+        &d,
+        "main.rux",
+        "--init using io\nextern \"kernel32\" GetTickCount64() -> int\n--main\n    io.print(GetTickCount64() > 0)\n--end\n",
+    );
+    assert_eq!(build_run(&d), "true\n");
+}
+
+#[test]
+fn extern_errors() {
+    let d = dir("extern-errors");
+    write(
+        &d,
+        "bad.rux",
+        "--init using string\nextern \"c\" name() -> string\nextern \"c\" 計算() -> int\nextern \"\" f() -> int\n--main\n--end\n",
+    );
+    let codes: Vec<String> = errors(&d, "bad.rux").into_iter().map(|e| e.0).collect();
+    assert_eq!(codes, ["E0236", "E0235", "E0235"]);
+    // A missing object file is a clear build error (not a linker crash).
+    write(
+        &d,
+        "main.rux",
+        "--init using io\nextern \"missing.o\" f() -> int\n--main\n    io.print(f())\n--end\n",
+    );
+    let o = runxc(&d, &["main.rux"]);
+    assert!(!o.status.success());
+    assert!(
+        String::from_utf8_lossy(&o.stderr).contains("not found"),
+        "{o:?}"
+    );
+}

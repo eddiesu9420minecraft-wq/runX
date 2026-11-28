@@ -555,7 +555,15 @@ impl FnState<'_> {
                 self.regs.insert(*dst, vec![self.regs[src][1]]);
             }
             Inst::Call { dst, func, args } => {
-                let argv: Vec<Value> = args.iter().flat_map(|a| self.regs[a].clone()).collect();
+                let external = self.cx.ir.functions[*func].external.is_some();
+                let argv: Vec<Value> = args
+                    .iter()
+                    .flat_map(|a| {
+                        let v = &self.regs[a];
+                        // A string goes to C as its (NUL-terminated) pointer only.
+                        if external { v[..1].to_vec() } else { v.clone() }
+                    })
+                    .collect();
                 let f = m.declare_func_in_func(self.cx.funcs[*func], b.func);
                 let call = b.ins().call(f, &argv);
                 if let Some(d) = dst {
@@ -865,6 +873,26 @@ pub fn compile_object_with(
     let mut funcs = Vec::new();
     let mut sigs = Vec::new();
     for (i, f) in ir.functions.iter().enumerate() {
+        if let Some(x) = &f.external {
+            // C ABI: int = int64_t, bool = 8-bit bool, string = const char* (runX
+            // strings always end with NUL, so only the pointer is passed).
+            let params: Vec<types::Type> = f
+                .params
+                .iter()
+                .map(|t| {
+                    if *t == IrType::Bool {
+                        types::I8
+                    } else {
+                        types::I64
+                    }
+                })
+                .collect();
+            let rets: Vec<types::Type> = f.ret.map(flat).unwrap_or(&[]).to_vec();
+            let sig = g.sig(&params, &rets);
+            funcs.push(g.declare(&x.symbol, Linkage::Import, &sig)?);
+            sigs.push(sig);
+            continue;
+        }
         let params: Vec<types::Type> = f.params.iter().flat_map(|t| flat(*t)).copied().collect();
         let rets: Vec<types::Type> = f.ret.map(flat).unwrap_or(&[]).to_vec();
         let sig = g.sig(&params, &rets);
@@ -880,6 +908,9 @@ pub fn compile_object_with(
     };
     g.debug = want_debug;
     for (i, f) in ir.functions.iter().enumerate() {
+        if f.external.is_some() {
+            continue;
+        }
         let mut slots = Vec::new();
         let info = g.define(funcs[i], sigs[i].clone(), |b, m| {
             let entry = b.create_block();

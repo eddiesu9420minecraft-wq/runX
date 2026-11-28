@@ -280,7 +280,7 @@ fn compile_file(
     target: Target,
     level: u8,
     debug_info: bool,
-) -> Result<(Vec<u8>, runx::ir::IrModule, Duration), Failure> {
+) -> Result<(Vec<u8>, Vec<String>, Duration), Failure> {
     let opt = OptLevel::from_level(level).expect("validated optimization level");
     let source = std::fs::read_to_string(src)
         .map_err(|e| format!("cannot read `{}`: {e}", src.display()))?;
@@ -367,7 +367,43 @@ fn compile_file(
         target.arch_name(),
         log::duration(cg_start.elapsed())
     );
-    Ok((object, ir, started.elapsed()))
+    // `extern` libraries and object files for the linker.
+    let mut link_inputs: Vec<String> = Vec::new();
+    for f in &ir.functions {
+        let Some(x) = &f.external else { continue };
+        let lib = x.library.trim();
+        let is_file = [".o", ".obj", ".a", ".lib"]
+            .iter()
+            .any(|e| lib.ends_with(e));
+        let input = if is_file {
+            let base = sources
+                .path(x.file)
+                .and_then(|p| p.parent())
+                .map(Path::to_path_buf)
+                .unwrap_or_default();
+            let p = base.join(lib);
+            if !p.is_file() {
+                return Err(format!(
+                    "`extern \"{lib}\"` (for `{}`): object file {} not found",
+                    x.symbol,
+                    p.display()
+                )
+                .into());
+            }
+            p.display().to_string()
+        } else {
+            match target.os {
+                runx::target::Os::Windows if lib.eq_ignore_ascii_case("kernel32") => continue,
+                runx::target::Os::Windows => format!("{lib}.lib"),
+                runx::target::Os::MacOs if lib == "c" || lib == "System" => continue,
+                _ => format!("-l{lib}"),
+            }
+        };
+        if !link_inputs.contains(&input) {
+            link_inputs.push(input);
+        }
+    }
+    Ok((object, link_inputs, started.elapsed()))
 }
 
 fn temp_object(target: Target) -> PathBuf {
@@ -389,13 +425,14 @@ fn link_and_verify(
     target: Target,
     linker: Option<&str>,
     debug_info: bool,
+    extra: &[String],
 ) -> Result<(String, Duration), Failure> {
     let obj_path = temp_object(target);
     std::fs::write(&obj_path, object)
         .map_err(|e| format!("cannot write temporary object file: {e}"))?;
     debug!("Temporary object file: {}", obj_path.display());
     let start = Instant::now();
-    let result = linker::link_with(&obj_path, exe, target, linker, debug_info);
+    let result = linker::link_with(&obj_path, exe, target, linker, debug_info, extra);
     let link_time = start.elapsed();
     let _ = std::fs::remove_file(&obj_path);
     let info = result?;
@@ -504,7 +541,7 @@ fn cmd_single(o: Opts) -> CmdResult {
         target_label(target),
         opt_label(opt, level)
     );
-    let (object, _, compile_time) = compile_file(&input, target, level, o.debug_info)?;
+    let (object, extra, compile_time) = compile_file(&input, target, level, o.debug_info)?;
     let stem = input
         .file_stem()
         .unwrap_or_default()
@@ -528,8 +565,14 @@ fn cmd_single(o: Opts) -> CmdResult {
     let exe = o
         .output
         .unwrap_or_else(|| input.with_file_name(format!("{stem}{}", target.exe_suffix())));
-    let (hash, link_time) =
-        link_and_verify(object, &exe, target, o.linker.as_deref(), o.debug_info)?;
+    let (hash, link_time) = link_and_verify(
+        object,
+        &exe,
+        target,
+        o.linker.as_deref(),
+        o.debug_info,
+        &extra,
+    )?;
     ok!(
         "Built {}: {}, {} total (compile {}, link {})",
         shown(&exe),
@@ -682,15 +725,21 @@ fn cmd_build(o: Opts, force_run: bool) -> CmdResult {
         f
     };
     // On a compile error we stop here: an old executable is never run.
-    let (object, _, compile_time) =
+    let (object, extra, compile_time) =
         compile_file(&p.entry, p.target, p.opt_level, debug_info).map_err(json_fail)?;
     if let Some(dir) = p.output.parent() {
         std::fs::create_dir_all(dir)
             .map_err(|e| json_fail(format!("cannot create `{}`: {e}", dir.display()).into()))?;
     }
-    let (hash, link_time) =
-        link_and_verify(object, &p.output, p.target, o.linker.as_deref(), debug_info)
-            .map_err(json_fail)?;
+    let (hash, link_time) = link_and_verify(
+        object,
+        &p.output,
+        p.target,
+        o.linker.as_deref(),
+        debug_info,
+        &extra,
+    )
+    .map_err(json_fail)?;
     artifact::write_record(&p.output, &hash)
         .map_err(|e| format!("cannot write the SHA-256 record: {e}"))?;
     let pdb = linker::pdb_path(&p.output);

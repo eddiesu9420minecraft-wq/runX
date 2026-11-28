@@ -63,6 +63,7 @@ fn empty_program() -> Program {
         inits: Vec::new(),
         functions: Vec::new(),
         globals: Vec::new(),
+        externs: Vec::new(),
         entry: Vec::new(),
         body: Vec::new(),
         warnings: Vec::new(),

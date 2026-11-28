@@ -22,7 +22,7 @@ pub fn link(
     target: Target,
     linker: Option<&str>,
 ) -> Result<LinkInfo, String> {
-    link_with(obj, exe, target, linker, false)
+    link_with(obj, exe, target, linker, false, &[])
 }
 
 /// The program database `link.exe /DEBUG` writes next to a Windows executable.
@@ -47,12 +47,15 @@ pub fn link_with(
     target: Target,
     linker: Option<&str>,
     debug: bool,
+    extra: &[String],
 ) -> Result<LinkInfo, String> {
     let mut cmd = match target.os {
         Os::Windows => windows_command(obj, exe, target, linker)?,
         Os::Linux => linux_command(obj, exe, target, linker)?,
         Os::MacOs => macos_command(obj, exe, target, linker)?,
     };
+    // `extern` libraries / object files (`foo.lib`, `-lm`, `native/add.o`).
+    cmd.args(extra);
     if debug && target.os == Os::Windows {
         cmd.arg("/DEBUG:FULL")
             .arg(format!("/PDB:{}", pdb_path(exe).display()))
