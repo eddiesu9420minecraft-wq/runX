@@ -179,6 +179,11 @@ pub enum Inst {
     Break,
     /// Jump to the next iteration of the innermost loop.
     Continue,
+    /// The following instructions belong to this source position (debug builds only).
+    Line {
+        line: u32,
+        col: u32,
+    },
 }
 
 impl Inst {
@@ -270,8 +275,12 @@ pub struct IrFunction {
     pub ret: Option<IrType>,
     /// 區域槽型別；前 `params.len()` 個是參數
     pub locals: Vec<IrType>,
+    /// Source names of the locals (empty for compiler temporaries).
+    pub local_names: Vec<String>,
     pub vregs: Vec<IrType>,
     pub body: Vec<Inst>,
+    /// Source line of the declaration.
+    pub line: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -284,6 +293,8 @@ pub struct IrModule {
     pub functions: Vec<IrFunction>,
     /// 進入點的區域槽型別
     pub locals: Vec<IrType>,
+    /// Source names of the entry point's locals (empty for temporaries).
+    pub local_names: Vec<String>,
     /// 進入點的虛擬暫存器型別
     pub vregs: Vec<IrType>,
     /// 進入點的指令序列
@@ -668,8 +679,19 @@ impl FnLowerer<'_> {
             }
             TStmt::Break => self.emit(Inst::Break),
             TStmt::Continue => self.emit(Inst::Continue),
+            TStmt::Line { line, col } => self.emit(Inst::Line {
+                line: *line,
+                col: *col,
+            }),
         }
     }
+}
+
+/// Source names of the locals, padded with "" for compiler temporaries.
+fn names_of(locals: &[crate::typeck::Local], total: usize) -> Vec<String> {
+    let mut names: Vec<String> = locals.iter().map(|l| l.name.clone()).collect();
+    names.resize(total, String::new());
+    names
 }
 
 fn locals_of(locals: &[crate::typeck::Local]) -> Vec<IrType> {
@@ -706,9 +728,11 @@ fn lower_function(
             .map(|t| ir_type(*t).expect("parameters are never void"))
             .collect(),
         ret: ir_type(f.ret),
+        local_names: names_of(&f.locals, l.locals.len()),
         locals: l.locals,
         vregs: l.vregs,
         body: l.body,
+        line: f.line,
     }
 }
 
@@ -816,6 +840,7 @@ pub fn lower(p: &TypedProgram) -> IrModule {
         strings,
         globals,
         functions,
+        local_names: names_of(&p.locals, locals.len()),
         locals,
         vregs,
         body,
@@ -944,6 +969,7 @@ fn fmt_body(
             }
             Inst::Break => writeln!(f, "break")?,
             Inst::Continue => writeln!(f, "continue")?,
+            Inst::Line { line, col } => writeln!(f, "; line {line}:{col}")?,
         }
     }
     Ok(())

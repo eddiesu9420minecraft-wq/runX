@@ -1,0 +1,750 @@
+//! Debug information for debug builds (`--profile debug`).
+//!
+//! In a debug build every local variable lives in its own stack slot at a fixed
+//! offset from the frame pointer, frame pointers are always kept, and each
+//! statement carries its source line (Cranelift source locations). From that the
+//! compiler writes:
+//!
+//! - **DWARF 4** (`.debug_info`, `.debug_abbrev`, `.debug_line`, `.debug_str`,
+//!   `.debug_ranges`) into ELF and Mach-O object files: a compile unit, one
+//!   `DW_TAG_subprogram` per function with `DW_AT_frame_base` = the frame pointer,
+//!   and `DW_TAG_formal_parameter` / `DW_TAG_variable` entries located with
+//!   `DW_OP_fbreg`. Types: `int` (signed, 8 bytes), `bool` (boolean, 1 byte) and
+//!   `string` (a struct of `ptr: char*` and `len: int`).
+//! - **CodeView** (`.debug$S`, `.debug$T`) into COFF object files: `S_GPROC32`,
+//!   `S_FRAMEPROC`, `S_REGREL32` (frame-pointer relative locals), a line table and a
+//!   SHA-256 file checksum. `link.exe /DEBUG` turns it into a PDB.
+
+use std::path::PathBuf;
+
+use cranelift_codegen::ir::StackSlot;
+use cranelift_module::FuncId;
+use cranelift_object::ObjectProduct;
+use gimli::write::{
+    Address, AttributeValue, DwarfUnit, EndianVec, Expression, LineProgram, LineString, Range,
+    RangeList, RelocateWriter, Relocation, RelocationTarget, Sections, Writer,
+};
+use gimli::{Encoding, Format, LineEncoding, LittleEndian, Register, constants as dw};
+use object::write::{Object, SectionId, SymbolId};
+use object::{RelocationEncoding, RelocationFlags, RelocationKind, SectionKind};
+
+use super::CompiledInfo;
+use crate::ir::IrType;
+use crate::target::{Arch, Os, Target};
+
+/// The source file a debug build describes.
+#[derive(Clone, Debug)]
+pub struct DebugSource {
+    /// Absolute path of the `.rux` file (what a debugger matches breakpoints against).
+    pub path: PathBuf,
+    /// The file's bytes (for the CodeView SHA-256 checksum).
+    pub text: Vec<u8>,
+    /// The directory the compiler ran in.
+    pub comp_dir: PathBuf,
+}
+
+/// File index that marks the prologue region (frame setup, parameter stores): it
+/// becomes the declaration line, and the body starts with a row of its own, so a
+/// debugger stopping "after the prologue" sees the parameters already stored.
+pub const PROLOGUE_FILE: u32 = 0x7f;
+
+/// Cranelift source-location bits: file index in the top 7 bits, line below.
+pub fn loc_bits(file: u32, line: u32) -> u32 {
+    ((file & 0x7f) << 24) | (line & 0x00ff_ffff)
+}
+
+/// The line number stored by [`loc_bits`].
+pub fn loc_line(bits: u32) -> u32 {
+    bits & 0x00ff_ffff
+}
+
+/// The file index stored by [`loc_bits`].
+pub fn loc_file(bits: u32) -> u32 {
+    (bits >> 24) & 0x7f
+}
+
+/// A variable of a debug build: where it lives relative to the frame pointer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VarDebug {
+    pub name: String,
+    pub ty: IrType,
+    /// Offset from the frame pointer (negative: below it).
+    pub fp_offset: i32,
+    pub param: bool,
+}
+
+/// Debug facts of one compiled function.
+#[derive(Clone, Debug)]
+pub struct FuncDebug {
+    pub(crate) func: FuncId,
+    /// Source name (`runx_main` for the entry point).
+    pub name: String,
+    /// Line of the declaration.
+    pub line: u32,
+    /// Machine-code size in bytes.
+    pub size: u32,
+    /// (code offset, file, line), sorted by offset; the first row is at offset 0.
+    pub rows: Vec<(u32, u32, u32)>,
+    pub vars: Vec<VarDebug>,
+    pub ret: Option<IrType>,
+}
+
+impl FuncDebug {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        func: FuncId,
+        name: String,
+        line: u32,
+        n_params: usize,
+        ret: Option<IrType>,
+        locals: &[IrType],
+        names: &[String],
+        slots: &[Option<StackSlot>],
+        info: CompiledInfo,
+    ) -> FuncDebug {
+        // One row for the prologue at offset 0, then the body rows.
+        let mut rows: Vec<(u32, u32, u32)> = vec![(0, 0, line)];
+        for (off, bits) in &info.rows {
+            if loc_file(*bits) == PROLOGUE_FILE {
+                continue;
+            }
+            let row = (*off, loc_file(*bits), loc_line(*bits));
+            match rows.last() {
+                Some(last) if last.0 == row.0 => {
+                    *rows.last_mut().unwrap() = row;
+                }
+                // Consecutive body rows of the same line are one row (the first
+                // body row stays separate from the prologue row).
+                Some(last) if rows.len() > 1 && last.1 == row.1 && last.2 == row.2 => {}
+                _ => rows.push(row),
+            }
+        }
+        if rows.len() > 1 && rows[1].0 == 0 {
+            // No prologue code at all: the body row replaces the prologue row.
+            rows.remove(0);
+        }
+        let fp = info.frame.frame_to_fp_offset as i64;
+        let vars = locals
+            .iter()
+            .enumerate()
+            .filter_map(|(i, ty)| {
+                let name = names.get(i).filter(|n| !n.is_empty())?;
+                let slot = slots.get(i).copied().flatten()?;
+                let off = info.frame.stackslots[slot].offset as i64 - fp;
+                Some(VarDebug {
+                    name: name.clone(),
+                    ty: *ty,
+                    fp_offset: off as i32,
+                    param: i < n_params,
+                })
+            })
+            .collect();
+        FuncDebug {
+            func,
+            name,
+            line,
+            size: info.size,
+            rows,
+            vars,
+            ret,
+        }
+    }
+}
+
+/// A global variable of a debug build (stored in the data section).
+#[derive(Clone, Debug)]
+pub(crate) struct GlobalDebug {
+    pub name: String,
+    pub ty: IrType,
+    pub symbol: SymbolId,
+}
+
+/// Add debug sections for `funcs` and `globals` to the object file.
+pub(crate) fn emit(
+    product: &mut ObjectProduct,
+    target: Target,
+    src: &DebugSource,
+    funcs: &[FuncDebug],
+    globals: &[GlobalDebug],
+) -> Result<(), String> {
+    // Address symbols: functions first, then globals.
+    let syms: Vec<SymbolId> = funcs
+        .iter()
+        .map(|f| product.function_symbol(f.func))
+        .chain(globals.iter().map(|g| g.symbol))
+        .collect();
+    match target.os {
+        Os::Windows => codeview(&mut product.object, target, src, funcs, globals, &syms),
+        Os::Linux | Os::MacOs => dwarf(&mut product.object, target, src, funcs, globals, &syms),
+    }
+}
+
+// ───────────────────────────── DWARF ─────────────────────────────
+
+/// A section being written, with the relocations it needs.
+#[derive(Clone)]
+struct RelocSection {
+    data: EndianVec<LittleEndian>,
+    relocs: Vec<Relocation>,
+}
+
+impl RelocateWriter for RelocSection {
+    type Writer = EndianVec<LittleEndian>;
+    fn writer(&self) -> &Self::Writer {
+        &self.data
+    }
+    fn writer_mut(&mut self) -> &mut Self::Writer {
+        &mut self.data
+    }
+    fn relocate(&mut self, r: Relocation) {
+        self.relocs.push(r);
+    }
+}
+
+fn dwarf_register(arch: Arch) -> Register {
+    match arch {
+        Arch::X86_64 => Register(6),   // rbp
+        Arch::Aarch64 => Register(29), // x29 (frame pointer)
+    }
+}
+
+fn dwarf(
+    obj: &mut Object<'static>,
+    target: Target,
+    src: &DebugSource,
+    funcs: &[FuncDebug],
+    globals: &[GlobalDebug],
+    syms: &[SymbolId],
+) -> Result<(), String> {
+    let e = |e: gimli::write::Error| format!("failed to write DWARF: {e}");
+    let encoding = Encoding {
+        format: Format::Dwarf32,
+        version: 4,
+        address_size: 8,
+    };
+    let mut dwarf = DwarfUnit::new(encoding);
+    let dir = src
+        .path
+        .parent()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let name = src
+        .path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "main.rux".into());
+    let mut lp = LineProgram::new(
+        encoding,
+        LineEncoding::default(),
+        LineString::String(dir.clone().into_bytes()),
+        None,
+        LineString::String(name.clone().into_bytes()),
+        None,
+    );
+    let dir_id = lp.default_directory();
+    let file_id = lp.add_file(LineString::String(name.into_bytes()), dir_id, None);
+    for (i, f) in funcs.iter().enumerate() {
+        lp.begin_sequence(Some(Address::Symbol {
+            symbol: i,
+            addend: 0,
+        }));
+        for (n, (off, _file, line)) in f.rows.iter().enumerate() {
+            let row = lp.row();
+            row.address_offset = *off as u64;
+            row.file = file_id;
+            row.line = *line as u64;
+            row.is_statement = true;
+            row.prologue_end = n == 1;
+            lp.generate_row();
+        }
+        lp.end_sequence(f.size as u64);
+    }
+    dwarf.unit.line_program = lp;
+
+    let ranges = RangeList(
+        funcs
+            .iter()
+            .enumerate()
+            .map(|(i, f)| Range::StartLength {
+                begin: Address::Symbol {
+                    symbol: i,
+                    addend: 0,
+                },
+                length: f.size as u64,
+            })
+            .collect(),
+    );
+    let ranges = dwarf.unit.ranges.add(ranges);
+    let root = dwarf.unit.root();
+    {
+        let cu = dwarf.unit.get_mut(root);
+        let producer = format!("runxc {}", crate::VERSION);
+        cu.set(
+            dw::DW_AT_producer,
+            AttributeValue::String(producer.into_bytes()),
+        );
+        cu.set(
+            dw::DW_AT_language,
+            AttributeValue::Language(dw::DW_LANG_C99),
+        );
+        cu.set(
+            dw::DW_AT_name,
+            AttributeValue::String(src.path.to_string_lossy().as_bytes().to_vec()),
+        );
+        cu.set(
+            dw::DW_AT_comp_dir,
+            AttributeValue::String(src.comp_dir.to_string_lossy().as_bytes().to_vec()),
+        );
+        cu.set(
+            dw::DW_AT_low_pc,
+            AttributeValue::Address(Address::Constant(0)),
+        );
+        cu.set(dw::DW_AT_ranges, AttributeValue::RangeListRef(ranges));
+    }
+
+    // Types.
+    let base = |dwarf: &mut DwarfUnit, name: &str, enc, size| {
+        let id = dwarf.unit.add(root, dw::DW_TAG_base_type);
+        let d = dwarf.unit.get_mut(id);
+        d.set(
+            dw::DW_AT_name,
+            AttributeValue::String(name.as_bytes().to_vec()),
+        );
+        d.set(dw::DW_AT_encoding, AttributeValue::Encoding(enc));
+        d.set(dw::DW_AT_byte_size, AttributeValue::Data1(size));
+        id
+    };
+    let t_int = base(&mut dwarf, "int", dw::DW_ATE_signed, 8);
+    let t_bool = base(&mut dwarf, "bool", dw::DW_ATE_boolean, 1);
+    let t_char = base(&mut dwarf, "char", dw::DW_ATE_unsigned_char, 1);
+    let t_ptr = dwarf.unit.add(root, dw::DW_TAG_pointer_type);
+    {
+        let d = dwarf.unit.get_mut(t_ptr);
+        d.set(dw::DW_AT_type, AttributeValue::UnitRef(t_char));
+        d.set(dw::DW_AT_byte_size, AttributeValue::Data1(8));
+    }
+    let t_str = dwarf.unit.add(root, dw::DW_TAG_structure_type);
+    {
+        let d = dwarf.unit.get_mut(t_str);
+        d.set(dw::DW_AT_name, AttributeValue::String(b"string".to_vec()));
+        d.set(dw::DW_AT_byte_size, AttributeValue::Data1(16));
+    }
+    for (name, ty, off) in [("ptr", t_ptr, 0u8), ("len", t_int, 8u8)] {
+        let m = dwarf.unit.add(t_str, dw::DW_TAG_member);
+        let d = dwarf.unit.get_mut(m);
+        d.set(
+            dw::DW_AT_name,
+            AttributeValue::String(name.as_bytes().to_vec()),
+        );
+        d.set(dw::DW_AT_type, AttributeValue::UnitRef(ty));
+        d.set(dw::DW_AT_data_member_location, AttributeValue::Data1(off));
+    }
+    let type_of = |t: IrType| match t {
+        IrType::I64 => t_int,
+        IrType::Bool => t_bool,
+        IrType::Str => t_str,
+    };
+
+    for (k, g) in globals.iter().enumerate() {
+        let id = dwarf.unit.add(root, dw::DW_TAG_variable);
+        let d = dwarf.unit.get_mut(id);
+        d.set(
+            dw::DW_AT_name,
+            AttributeValue::String(g.name.as_bytes().to_vec()),
+        );
+        d.set(dw::DW_AT_type, AttributeValue::UnitRef(type_of(g.ty)));
+        d.set(dw::DW_AT_external, AttributeValue::Flag(true));
+        let mut loc = Expression::new();
+        loc.op_addr(Address::Symbol {
+            symbol: funcs.len() + k,
+            addend: 0,
+        });
+        d.set(dw::DW_AT_location, AttributeValue::Exprloc(loc));
+    }
+
+    let fp = dwarf_register(target.arch);
+    for (i, f) in funcs.iter().enumerate() {
+        let sp = dwarf.unit.add(root, dw::DW_TAG_subprogram);
+        {
+            let d = dwarf.unit.get_mut(sp);
+            d.set(
+                dw::DW_AT_name,
+                AttributeValue::String(f.name.as_bytes().to_vec()),
+            );
+            d.set(
+                dw::DW_AT_low_pc,
+                AttributeValue::Address(Address::Symbol {
+                    symbol: i,
+                    addend: 0,
+                }),
+            );
+            d.set(dw::DW_AT_high_pc, AttributeValue::Udata(f.size as u64));
+            let mut fb = Expression::new();
+            fb.op_reg(fp);
+            d.set(dw::DW_AT_frame_base, AttributeValue::Exprloc(fb));
+            d.set(
+                dw::DW_AT_decl_file,
+                AttributeValue::FileIndex(Some(file_id)),
+            );
+            d.set(dw::DW_AT_decl_line, AttributeValue::Udata(f.line as u64));
+            d.set(dw::DW_AT_external, AttributeValue::Flag(true));
+            if let Some(r) = f.ret {
+                d.set(dw::DW_AT_type, AttributeValue::UnitRef(type_of(r)));
+            }
+        }
+        for v in &f.vars {
+            let tag = if v.param {
+                dw::DW_TAG_formal_parameter
+            } else {
+                dw::DW_TAG_variable
+            };
+            let id = dwarf.unit.add(sp, tag);
+            let d = dwarf.unit.get_mut(id);
+            d.set(
+                dw::DW_AT_name,
+                AttributeValue::String(v.name.as_bytes().to_vec()),
+            );
+            d.set(dw::DW_AT_type, AttributeValue::UnitRef(type_of(v.ty)));
+            let mut loc = Expression::new();
+            loc.op_fbreg(v.fp_offset as i64);
+            d.set(dw::DW_AT_location, AttributeValue::Exprloc(loc));
+            d.set(
+                dw::DW_AT_decl_file,
+                AttributeValue::FileIndex(Some(file_id)),
+            );
+            d.set(dw::DW_AT_decl_line, AttributeValue::Udata(f.line as u64));
+        }
+    }
+
+    let mut sections = Sections::new(RelocSection {
+        data: EndianVec::new(LittleEndian),
+        relocs: Vec::new(),
+    });
+    dwarf.write(&mut sections).map_err(e)?;
+
+    let macho = target.os == Os::MacOs;
+    let segment = if macho {
+        b"__DWARF".to_vec()
+    } else {
+        Vec::new()
+    };
+    let mut out: Vec<(gimli::SectionId, RelocSection)> = Vec::new();
+    sections.for_each(|id, s| -> Result<(), String> {
+        let s: &RelocSection = s;
+        if !s.data.slice().is_empty() {
+            out.push((id, s.clone()));
+        }
+        Ok(())
+    })?;
+    for (id, mut s) in out {
+        // References between debug sections: there is exactly one object file per
+        // executable, so a section offset in the object is the final offset. Mach-O
+        // never relocates them; for ELF they are written as plain values too.
+        let mut addr_relocs = Vec::new();
+        for r in &s.relocs {
+            match r.target {
+                RelocationTarget::Section(_) => {
+                    s.data
+                        .write_udata_at(r.offset, r.addend as u64, r.size)
+                        .map_err(e)?;
+                }
+                RelocationTarget::Symbol(sym) => {
+                    addr_relocs.push((r.offset, sym, r.addend, r.size))
+                }
+            }
+        }
+        let name = if macho {
+            format!("__{}", &id.name()[1..])
+        } else {
+            id.name().to_string()
+        };
+        let sec = obj.add_section(segment.clone(), name.into_bytes(), SectionKind::Debug);
+        obj.set_section_data(sec, s.data.into_vec(), 1);
+        for (offset, sym, addend, size) in addr_relocs {
+            obj.add_relocation(
+                sec,
+                object::write::Relocation {
+                    offset: offset as u64,
+                    symbol: syms[sym],
+                    addend,
+                    flags: RelocationFlags::Generic {
+                        kind: RelocationKind::Absolute,
+                        encoding: RelocationEncoding::Generic,
+                        size: size * 8,
+                    },
+                },
+            )
+            .map_err(|e| format!("failed to add a DWARF relocation: {e}"))?;
+        }
+    }
+    Ok(())
+}
+
+// ─────────────────────────── CodeView ───────────────────────────
+
+const CV_SIGNATURE_C13: u32 = 4;
+const DEBUG_S_SYMBOLS: u32 = 0xF1;
+const DEBUG_S_LINES: u32 = 0xF2;
+const DEBUG_S_STRINGTABLE: u32 = 0xF3;
+const DEBUG_S_FILECHKSMS: u32 = 0xF4;
+
+const S_END: u16 = 0x0006;
+const S_FRAMEPROC: u16 = 0x1012;
+const S_OBJNAME: u16 = 0x1101;
+const S_GPROC32: u16 = 0x1110;
+const S_REGREL32: u16 = 0x1111;
+const S_COMPILE3: u16 = 0x113C;
+const S_GDATA32: u16 = 0x110D;
+
+const LF_FIELDLIST: u16 = 0x1203;
+const LF_STRUCTURE: u16 = 0x1505;
+const LF_MEMBER: u16 = 0x150D;
+
+/// Predefined CodeView types.
+pub const T_INT8: u32 = 0x0076; // 64-bit signed integer
+pub const T_BOOL08: u32 = 0x0030;
+pub const T_64PCHAR: u32 = 0x0610;
+/// The first user-defined type index: `LF_FIELDLIST` of `string`, then `LF_STRUCTURE`.
+const T_STRING: u32 = 0x1001;
+
+const CV_AMD64_RBP: u16 = 334;
+const CV_ARM64_FP: u16 = 29;
+
+fn u16le(b: &mut Vec<u8>, v: u16) {
+    b.extend_from_slice(&v.to_le_bytes());
+}
+fn u32le(b: &mut Vec<u8>, v: u32) {
+    b.extend_from_slice(&v.to_le_bytes());
+}
+fn cstr(b: &mut Vec<u8>, s: &str) {
+    b.extend_from_slice(s.as_bytes());
+    b.push(0);
+}
+
+/// A symbol record (`reclen`, `kind`, payload), zero-padded to 4 bytes.
+fn sym_record(out: &mut Vec<u8>, kind: u16, payload: &[u8]) {
+    let mut body = payload.to_vec();
+    while !(body.len() + 4).is_multiple_of(4) {
+        body.push(0);
+    }
+    u16le(out, (body.len() + 2) as u16);
+    u16le(out, kind);
+    out.extend_from_slice(&body);
+}
+
+/// A type record, padded with `LF_PAD` bytes to 4 bytes.
+fn type_record(out: &mut Vec<u8>, leaf: u16, payload: &[u8]) {
+    let mut body = payload.to_vec();
+    while !(body.len() + 4).is_multiple_of(4) {
+        let left = 4 - (body.len() + 4) % 4;
+        body.push(0xF0 + left as u8);
+    }
+    u16le(out, (body.len() + 2) as u16);
+    u16le(out, leaf);
+    out.extend_from_slice(&body);
+}
+
+fn subsection(out: &mut Vec<u8>, kind: u32, data: &[u8]) {
+    u32le(out, kind);
+    u32le(out, data.len() as u32);
+    out.extend_from_slice(data);
+    while !out.len().is_multiple_of(4) {
+        out.push(0);
+    }
+}
+
+/// The CodeView type of a runX type.
+pub fn cv_type(t: IrType) -> u32 {
+    match t {
+        IrType::I64 => T_INT8,
+        IrType::Bool => T_BOOL08,
+        IrType::Str => T_STRING,
+    }
+}
+
+fn codeview(
+    obj: &mut Object<'static>,
+    target: Target,
+    src: &DebugSource,
+    funcs: &[FuncDebug],
+    globals: &[GlobalDebug],
+    syms: &[SymbolId],
+) -> Result<(), String> {
+    use sha2::Digest;
+    let (secrel, section, machine, fp_reg) = match target.arch {
+        Arch::X86_64 => (
+            object::pe::IMAGE_REL_AMD64_SECREL,
+            object::pe::IMAGE_REL_AMD64_SECTION,
+            0xD0u16,
+            CV_AMD64_RBP,
+        ),
+        Arch::Aarch64 => (
+            object::pe::IMAGE_REL_ARM64_SECREL,
+            object::pe::IMAGE_REL_ARM64_SECTION,
+            0xF6u16,
+            CV_ARM64_FP,
+        ),
+    };
+
+    // .debug$T: the `string` struct { ptr: char*, len: int }.
+    let mut types = Vec::new();
+    u32le(&mut types, CV_SIGNATURE_C13);
+    let mut fields = Vec::new();
+    for (name, ty, off) in [("ptr", T_64PCHAR, 0u16), ("len", T_INT8, 8u16)] {
+        u16le(&mut fields, LF_MEMBER);
+        u16le(&mut fields, 3); // public
+        u32le(&mut fields, ty);
+        u16le(&mut fields, off);
+        cstr(&mut fields, name);
+        while fields.len() % 4 != 0 {
+            let left = 4 - fields.len() % 4;
+            fields.push(0xF0 + left as u8);
+        }
+    }
+    type_record(&mut types, LF_FIELDLIST, &fields); // 0x1000
+    let mut st = Vec::new();
+    u16le(&mut st, 2); // member count
+    u16le(&mut st, 0); // properties
+    u32le(&mut st, 0x1000); // field list
+    u32le(&mut st, 0); // derived
+    u32le(&mut st, 0); // vshape
+    u16le(&mut st, 16); // size
+    cstr(&mut st, "string");
+    type_record(&mut types, LF_STRUCTURE, &st); // 0x1001
+
+    // .debug$S
+    let mut syms_sub = Vec::new();
+    let mut p = Vec::new();
+    u32le(&mut p, 0);
+    cstr(&mut p, &src.path.with_extension("obj").to_string_lossy());
+    sym_record(&mut syms_sub, S_OBJNAME, &p);
+    let mut p = Vec::new();
+    u32le(&mut p, 0x00); // language C, no flags
+    u16le(&mut p, machine);
+    let ver: Vec<u16> = crate::VERSION
+        .split(['.', '-'])
+        .take(3)
+        .map(|n| n.parse().unwrap_or(0))
+        .collect();
+    for _ in 0..2 {
+        for k in 0..4 {
+            u16le(&mut p, ver.get(k).copied().unwrap_or(0));
+        }
+    }
+    cstr(&mut p, &format!("runxc {}", crate::VERSION));
+    sym_record(&mut syms_sub, S_COMPILE3, &p);
+
+    // Relocations inside the symbols / lines subsections: (offset in .debug$S, symbol, type).
+    let mut relocs: Vec<(usize, SymbolId, object::pe::RelocationType)> = Vec::new();
+    // The .debug$S data starts with the 4-byte signature and an 8-byte subsection header.
+    let sym_base = 4 + 8;
+    for (i, f) in funcs.iter().enumerate() {
+        let mut p = Vec::new();
+        u32le(&mut p, 0); // parent
+        u32le(&mut p, 0); // end
+        u32le(&mut p, 0); // next
+        u32le(&mut p, f.size);
+        let dbg_start = f.rows.get(1).map(|r| r.0).unwrap_or(0);
+        u32le(&mut p, dbg_start);
+        u32le(&mut p, f.size);
+        u32le(&mut p, 0); // function type: none
+        let off_pos = p.len();
+        u32le(&mut p, 0); // offset (SECREL)
+        u16le(&mut p, 0); // segment (SECTION)
+        p.push(0); // flags
+        cstr(&mut p, &f.name);
+        let rec_start = syms_sub.len() + 4; // after reclen + kind
+        relocs.push((sym_base + rec_start + off_pos, syms[i], secrel));
+        relocs.push((sym_base + rec_start + off_pos + 4, syms[i], section));
+        sym_record(&mut syms_sub, S_GPROC32, &p);
+
+        let mut p = Vec::new();
+        u32le(&mut p, 0); // frame size (unknown; locals use S_REGREL32)
+        u32le(&mut p, 0);
+        u32le(&mut p, 0);
+        u32le(&mut p, 0);
+        u32le(&mut p, 0);
+        u16le(&mut p, 0);
+        // Local and parameter base pointer: the frame pointer (encoded as 2).
+        u32le(&mut p, (2 << 14) | (2 << 16));
+        sym_record(&mut syms_sub, S_FRAMEPROC, &p);
+
+        for v in &f.vars {
+            let mut p = Vec::new();
+            u32le(&mut p, v.fp_offset as u32);
+            u32le(&mut p, cv_type(v.ty));
+            u16le(&mut p, fp_reg);
+            cstr(&mut p, &v.name);
+            sym_record(&mut syms_sub, S_REGREL32, &p);
+        }
+        sym_record(&mut syms_sub, S_END, &[]);
+    }
+
+    for (k, g) in globals.iter().enumerate() {
+        let mut p = Vec::new();
+        u32le(&mut p, cv_type(g.ty));
+        let off_pos = p.len();
+        u32le(&mut p, 0); // offset (SECREL)
+        u16le(&mut p, 0); // segment (SECTION)
+        cstr(&mut p, &g.name);
+        let rec_start = syms_sub.len() + 4;
+        let sym = syms[funcs.len() + k];
+        relocs.push((sym_base + rec_start + off_pos, sym, secrel));
+        relocs.push((sym_base + rec_start + off_pos + 4, sym, section));
+        sym_record(&mut syms_sub, S_GDATA32, &p);
+    }
+
+    let mut data = Vec::new();
+    u32le(&mut data, CV_SIGNATURE_C13);
+    subsection(&mut data, DEBUG_S_SYMBOLS, &syms_sub);
+
+    for (i, f) in funcs.iter().enumerate() {
+        let mut l = Vec::new();
+        let header = data.len() + 8;
+        relocs.push((header, syms[i], secrel));
+        relocs.push((header + 4, syms[i], section));
+        u32le(&mut l, 0); // offset (SECREL)
+        u16le(&mut l, 0); // segment (SECTION)
+        u16le(&mut l, 0); // flags: no columns
+        u32le(&mut l, f.size);
+        u32le(&mut l, 0); // file id: offset in the checksum subsection
+        u32le(&mut l, f.rows.len() as u32);
+        u32le(&mut l, 12 + 8 * f.rows.len() as u32);
+        for (off, _file, line) in &f.rows {
+            u32le(&mut l, *off);
+            u32le(&mut l, (line & 0x00ff_ffff) | 0x8000_0000);
+        }
+        subsection(&mut data, DEBUG_S_LINES, &l);
+    }
+
+    let mut ck = Vec::new();
+    u32le(&mut ck, 1); // file name: offset 1 in the string table
+    ck.push(32);
+    ck.push(3); // SHA-256
+    ck.extend_from_slice(&sha2::Sha256::digest(&src.text));
+    while ck.len() % 4 != 0 {
+        ck.push(0);
+    }
+    subsection(&mut data, DEBUG_S_FILECHKSMS, &ck);
+    let mut strtab = vec![0u8];
+    cstr(&mut strtab, &src.path.to_string_lossy());
+    subsection(&mut data, DEBUG_S_STRINGTABLE, &strtab);
+
+    let s_sec: SectionId = obj.add_section(Vec::new(), b".debug$S".to_vec(), SectionKind::Debug);
+    obj.set_section_data(s_sec, data, 4);
+    for (offset, symbol, typ) in relocs {
+        obj.add_relocation(
+            s_sec,
+            object::write::Relocation {
+                offset: offset as u64,
+                symbol,
+                addend: 0,
+                flags: RelocationFlags::Coff { typ },
+            },
+        )
+        .map_err(|e| format!("failed to add a CodeView relocation: {e}"))?;
+    }
+    let t_sec = obj.add_section(Vec::new(), b".debug$T".to_vec(), SectionKind::Debug);
+    obj.set_section_data(t_sec, types, 4);
+    Ok(())
+}

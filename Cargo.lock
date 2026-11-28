@@ -518,6 +518,7 @@ dependencies = [
  "cranelift-module",
  "cranelift-object",
  "find-msvc-tools",
+ "gimli",
  "object",
  "serde",
  "serde_json",

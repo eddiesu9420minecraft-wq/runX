@@ -5,6 +5,7 @@
 //!   由各平台唯一的作業系統進入點呼叫。
 //! - 執行期（輸出、結束、Shell）只產生程式實際用到的部分，見 [`runtime`]。
 
+pub mod debuginfo;
 mod runtime;
 
 use std::collections::HashMap;
@@ -12,8 +13,8 @@ use std::str::FromStr;
 
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{
-    AbiParam, Block, Function, GlobalValue, GlobalValueData, InstBuilder, Signature, TrapCode,
-    UserFuncName, Value, types,
+    AbiParam, Block, Function, GlobalValue, GlobalValueData, InstBuilder, Signature, SourceLoc,
+    StackSlot, StackSlotData, StackSlotKind, TrapCode, UserFuncName, Value, types,
 };
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_codegen::{Context, isa};
@@ -77,6 +78,16 @@ pub(crate) struct Gen {
     fctx: FunctionBuilderContext,
     target: Target,
     imports: HashMap<&'static str, FuncId>,
+    /// Generate debug information (stack-slot locals, line tables).
+    debug: bool,
+}
+
+/// Machine-code facts of one compiled function (debug builds).
+pub(crate) struct CompiledInfo {
+    pub size: u32,
+    /// (code offset, source-location bits) at every change of location.
+    pub rows: Vec<(u32, u32)>,
+    pub frame: cranelift_codegen::MachBufferFrameLayout,
 }
 
 pub(crate) fn err<E: std::fmt::Debug>(what: &str) -> impl FnOnce(E) -> String + '_ {
@@ -124,7 +135,7 @@ impl Gen {
         id: FuncId,
         sig: Signature,
         body: impl FnOnce(&mut FunctionBuilder, &mut ObjectModule),
-    ) -> Result<(), String> {
+    ) -> Result<Option<CompiledInfo>, String> {
         let cfg = self.module.target_config();
         self.ctx.func = Function::with_name_signature(UserFuncName::user(0, id.as_u32()), sig);
         {
@@ -150,8 +161,40 @@ impl Gen {
         self.module
             .define_function(id, &mut self.ctx)
             .map_err(err("failed to generate machine code"))?;
+        let info = if self.debug {
+            let base = self.ctx.func.params.base_srcloc();
+            let cc = self
+                .ctx
+                .compiled_code()
+                .ok_or("missing compiled code for debug information")?;
+            let mut rows: Vec<(u32, u32)> = Vec::new();
+            for l in cc.buffer.get_srclocs_sorted() {
+                let loc = if l.loc.is_abs() {
+                    l.loc.as_abs()
+                } else {
+                    l.loc.relocate(base)
+                };
+                if loc.is_default() || l.start == l.end {
+                    continue;
+                }
+                if rows.last().map(|r| r.1) != Some(loc.bits()) {
+                    rows.push((l.start, loc.bits()));
+                }
+            }
+            Some(CompiledInfo {
+                size: cc.buffer.data().len() as u32,
+                rows,
+                frame: cc
+                    .buffer
+                    .frame_layout()
+                    .cloned()
+                    .ok_or("missing frame layout for debug information")?,
+            })
+        } else {
+            None
+        };
         self.module.clear_context(&mut self.ctx);
-        Ok(())
+        Ok(info)
     }
 
     /// 唯讀資料；結尾一律補上 NUL（runX 字串的不變式：內容以 NUL 結尾）。
@@ -216,6 +259,7 @@ struct BodyCx<'a> {
 impl BodyCx<'_> {
     /// 產生一個函數（或進入點）的本體。`params` 為函數參數（已攤平）；
     /// 回傳控制流程是否已經在最後離開（return），也就是不會再往下執行。
+    #[allow(clippy::too_many_arguments)]
     fn lower(
         &self,
         b: &mut FunctionBuilder,
@@ -224,44 +268,81 @@ impl BodyCx<'_> {
         n_params: usize,
         params: &[Value],
         insts: &[Inst],
-    ) -> bool {
-        // 每個 local 對應 1 個（int、bool）或 2 個（string：指標、長度）Cranelift 變數。
-        // Cranelift 的 SSA 建構器會在 if / while / for 的匯合點自動插入區塊參數（phi）。
+        debug: bool,
+    ) -> (bool, Vec<Option<StackSlot>>) {
+        // Release: each local is 1 (int, bool) or 2 (string: pointer, length) Cranelift
+        // variables; the SSA builder inserts block parameters (phi) at the joins.
+        // Debug: each local lives in its own stack slot for its whole lifetime, so a
+        // debugger always finds the current value at a fixed frame offset.
         let mut param_vals = params.iter().copied();
-        let vars: Vec<Vec<Variable>> = locals
-            .iter()
-            .enumerate()
-            .map(|(i, t)| {
-                flat(*t)
-                    .iter()
-                    .map(|ty| {
-                        let v = b.declare_var(*ty);
-                        let init = if i < n_params {
-                            param_vals.next().expect("parameter count matches")
-                        } else {
-                            b.ins().iconst(*ty, 0)
-                        };
-                        b.def_var(v, init);
-                        v
-                    })
-                    .collect()
-            })
-            .collect();
+        let mut slots = Vec::new();
+        let mut vars: Vec<Store> = Vec::new();
+        for (i, t) in locals.iter().enumerate() {
+            let mut init = |b: &mut FunctionBuilder, ty: types::Type| {
+                if i < n_params {
+                    param_vals.next().expect("parameter count matches")
+                } else {
+                    b.ins().iconst(ty, 0)
+                }
+            };
+            if debug {
+                let size = 8 * flat(*t).len() as u32;
+                let slot = b.create_sized_stack_slot(StackSlotData::new(
+                    StackSlotKind::ExplicitSlot,
+                    size,
+                    3,
+                ));
+                for (k, ty) in flat(*t).iter().enumerate() {
+                    let v = init(b, *ty);
+                    b.ins().stack_store(types::I64, v, slot, 8 * k as i32);
+                }
+                slots.push(Some(slot));
+                vars.push(Store::Slot(slot));
+            } else {
+                slots.push(None);
+                let mut vs = Vec::new();
+                for ty in flat(*t) {
+                    let v = b.declare_var(*ty);
+                    let val = init(b, *ty);
+                    b.def_var(v, val);
+                    vs.push(v);
+                }
+                vars.push(Store::Vars(vs));
+            }
+        }
         let mut st = FnState {
             cx: *self,
             vars,
+            types: locals.to_vec(),
             regs: HashMap::new(),
             loops: Vec::new(),
             data: HashMap::new(),
+            loc: SourceLoc::default(),
         };
-        st.block(b, m, insts)
+        (st.block(b, m, insts), slots)
     }
+}
+
+/// Where a local lives.
+enum Store {
+    /// SSA variables (release builds).
+    Vars(Vec<Variable>),
+    /// A stack slot (debug builds): component `k` at offset `8 * k`.
+    Slot(StackSlot),
+}
+
+/// Source-location bits of a position (see [`debuginfo::loc_bits`]).
+pub(crate) fn srcloc(file: u32, line: u32) -> SourceLoc {
+    SourceLoc::new(debuginfo::loc_bits(file, line))
 }
 
 /// Code generation state of one function.
 struct FnState<'a> {
     cx: BodyCx<'a>,
-    vars: Vec<Vec<Variable>>,
+    vars: Vec<Store>,
+    types: Vec<IrType>,
+    /// Current source location (debug builds).
+    loc: SourceLoc,
     regs: HashMap<VReg, Vec<Value>>,
     /// Innermost loop last: (`continue` target, `break` target).
     loops: Vec<(Block, Block)>,
@@ -280,6 +361,32 @@ impl FnState<'_> {
 
     fn val(&self, r: &VReg) -> Value {
         self.regs[r][0]
+    }
+
+    fn load_local(&self, b: &mut FunctionBuilder, local: usize) -> Vec<Value> {
+        match &self.vars[local] {
+            Store::Vars(vs) => vs.iter().map(|v| b.use_var(*v)).collect(),
+            Store::Slot(slot) => flat(self.types[local])
+                .iter()
+                .enumerate()
+                .map(|(k, ty)| b.ins().stack_load(types::I64, *ty, *slot, 8 * k as i32))
+                .collect(),
+        }
+    }
+
+    fn store_local(&self, b: &mut FunctionBuilder, local: usize, vals: &[Value]) {
+        match &self.vars[local] {
+            Store::Vars(vs) => {
+                for (var, val) in vs.iter().zip(vals) {
+                    b.def_var(*var, *val);
+                }
+            }
+            Store::Slot(slot) => {
+                for (k, val) in vals.iter().enumerate() {
+                    b.ins().stack_store(types::I64, *val, *slot, 8 * k as i32);
+                }
+            }
+        }
     }
 
     /// Lower a list of instructions; returns `true` when control has left
@@ -350,13 +457,16 @@ impl FnState<'_> {
                 self.regs.insert(*dst, vec![ptr, len]);
             }
             Inst::LoadLocal { dst, local } => {
-                let vals = self.vars[*local].iter().map(|v| b.use_var(*v)).collect();
+                let vals = self.load_local(b, *local);
                 self.regs.insert(*dst, vals);
             }
             Inst::StoreLocal { local, src } => {
-                for (var, val) in self.vars[*local].iter().zip(&self.regs[src]) {
-                    b.def_var(*var, *val);
-                }
+                let vals = self.regs[src].clone();
+                self.store_local(b, *local, &vals);
+            }
+            Inst::Line { line, .. } => {
+                self.loc = srcloc(0, *line);
+                b.set_srcloc(self.loc);
             }
             Inst::LoadGlobal { dst, global } => {
                 let addr = self.addr(b, m, self.cx.globals[*global]);
@@ -507,9 +617,13 @@ impl FnState<'_> {
                 let header = b.create_block();
                 let body_b = b.create_block();
                 let exit = b.create_block();
+                let loop_loc = self.loc;
                 b.ins().jump(header, &[]);
                 // The condition is recomputed at the top of every iteration.
                 b.switch_to_block(header);
+                if !loop_loc.is_default() {
+                    b.set_srcloc(loop_loc);
+                }
                 self.block(b, m, cond_body);
                 match cond {
                     Some(c) => {
@@ -536,7 +650,7 @@ impl FnState<'_> {
             } => {
                 // start / end were evaluated once, before the loop.
                 let (s, e) = (self.val(start), self.val(end));
-                let counter = self.vars[*var][0];
+                let loop_loc = self.loc;
                 let body_b = b.create_block();
                 let latch = b.create_block();
                 let exit = b.create_block();
@@ -546,7 +660,7 @@ impl FnState<'_> {
                     IntCC::SignedLessThan
                 };
                 let enter = b.ins().icmp(cc, s, e);
-                b.def_var(counter, s);
+                self.store_local(b, *var, &[s]);
                 b.ins().brif(enter, body_b, &[], exit, &[]);
 
                 b.switch_to_block(body_b);
@@ -559,19 +673,22 @@ impl FnState<'_> {
                 // `continue` lands here. The counter is compared before it is
                 // incremented, so `..=i64::MAX` ends without overflowing.
                 b.switch_to_block(latch);
-                let i = b.use_var(counter);
+                if !loop_loc.is_default() {
+                    b.set_srcloc(loop_loc);
+                }
+                let i = self.load_local(b, *var)[0];
                 if *inclusive {
                     let step = b.create_block();
                     let done = b.ins().icmp(IntCC::Equal, i, e);
                     b.ins().brif(done, exit, &[], step, &[]);
                     b.switch_to_block(step);
                     let next = b.ins().iadd_imm_s(i, 1);
-                    b.def_var(counter, next);
+                    self.store_local(b, *var, &[next]);
                     b.ins().jump(body_b, &[]);
                 } else {
                     // i < end, so i + 1 <= i64::MAX.
                     let next = b.ins().iadd_imm_s(i, 1);
-                    b.def_var(counter, next);
+                    self.store_local(b, *var, &[next]);
                     let more = b.ins().icmp(IntCC::SignedLessThan, next, e);
                     b.ins().brif(more, body_b, &[], exit, &[]);
                 }
@@ -677,11 +794,30 @@ impl Gen {
 
 /// 將 IR 編譯成指定目標的目的檔位元組。
 pub fn compile_object(ir: &IrModule, target: Target, opt: OptLevel) -> Result<Vec<u8>, String> {
+    compile_object_with(ir, target, opt, None)
+}
+
+/// Like [`compile_object`]; with `debug`, every local lives in a stack slot, frame
+/// pointers are kept, and DWARF (ELF / Mach-O) or CodeView (COFF) debug information
+/// describing `debug`'s source file is added to the object file.
+pub fn compile_object_with(
+    ir: &IrModule,
+    target: Target,
+    opt: OptLevel,
+    debug: Option<&debuginfo::DebugSource>,
+) -> Result<Vec<u8>, String> {
     let triple = Triple::from_str(target.triple()).map_err(err("invalid target triple"))?;
     let mut flags = settings::builder();
     flags
         .set("opt_level", opt.cranelift_name())
         .map_err(err("invalid Cranelift setting"))?;
+    if debug.is_some() {
+        // A debugger walks the stack through the frame-pointer chain and finds
+        // locals relative to the frame pointer.
+        flags
+            .set("preserve_frame_pointers", "true")
+            .map_err(err("invalid Cranelift setting"))?;
+    }
     // macOS 要求位置無關程式碼；Windows 與 Linux（靜態連結）使用絕對位址即可。
     flags
         .set(
@@ -705,7 +841,10 @@ pub fn compile_object(ir: &IrModule, target: Target, opt: OptLevel) -> Result<Ve
         fctx: FunctionBuilderContext::new(),
         target,
         imports: HashMap::new(),
+        debug: false,
     };
+    let want_debug = debug.is_some();
+    let mut fdebug: Vec<debuginfo::FuncDebug> = Vec::new();
 
     let uses = Uses::scan(ir);
     let rt = runtime::build(&mut g, uses)?;
@@ -739,13 +878,28 @@ pub fn compile_object(ir: &IrModule, target: Target, opt: OptLevel) -> Result<Ve
         globals: &globals,
         ir,
     };
+    g.debug = want_debug;
     for (i, f) in ir.functions.iter().enumerate() {
-        g.define(funcs[i], sigs[i].clone(), |b, m| {
+        let mut slots = Vec::new();
+        let info = g.define(funcs[i], sigs[i].clone(), |b, m| {
             let entry = b.create_block();
             b.append_block_params_for_function_params(entry);
             b.switch_to_block(entry);
+            if want_debug {
+                b.set_srcloc(srcloc(debuginfo::PROLOGUE_FILE, f.line));
+            }
             let params = b.block_params(entry).to_vec();
-            if !cx.lower(b, m, &f.locals, f.params.len(), &params, &f.body) {
+            let (left, s) = cx.lower(
+                b,
+                m,
+                &f.locals,
+                f.params.len(),
+                &params,
+                &f.body,
+                want_debug,
+            );
+            slots = s;
+            if !left {
                 if f.ret.is_none() {
                     b.ins().return_(&[]);
                 } else {
@@ -755,6 +909,19 @@ pub fn compile_object(ir: &IrModule, target: Target, opt: OptLevel) -> Result<Ve
                 }
             }
         })?;
+        if let Some(info) = info {
+            fdebug.push(debuginfo::FuncDebug::new(
+                funcs[i],
+                f.name.clone(),
+                f.line,
+                f.params.len(),
+                f.ret,
+                &f.locals,
+                &f.local_names,
+                &slots,
+                info,
+            ));
+        }
     }
 
     // runx_main(arg) -> i32：依序執行所有 --run 與 --main。
@@ -762,10 +929,15 @@ pub fn compile_object(ir: &IrModule, target: Target, opt: OptLevel) -> Result<Ve
     let main_sig = g.sig(&[types::I64], &[types::I32]);
     let main = g.declare("runx_main", Linkage::Export, &main_sig)?;
     let os = target.os;
-    g.define(main, main_sig, |b, m| {
+    let main_line = first_line(&ir.body);
+    let mut main_slots = Vec::new();
+    let main_info = g.define(main, main_sig, |b, m| {
         let entry = b.create_block();
         b.append_block_params_for_function_params(entry);
         b.switch_to_block(entry);
+        if want_debug {
+            b.set_srcloc(srcloc(debuginfo::PROLOGUE_FILE, main_line));
+        }
         let arg = b.block_params(entry)[0];
         if let Some(envp) = rt.envp {
             let envp_val = match os {
@@ -782,11 +954,27 @@ pub fn compile_object(ir: &IrModule, target: Target, opt: OptLevel) -> Result<Ve
             let addr = b.ins().symbol_value(types::I64, gv);
             b.ins().store(runtime::flags(), envp_val, addr, 0);
         }
-        if !cx.lower(b, m, &ir.locals, 0, &[], &ir.body) {
+        let (left, s) = cx.lower(b, m, &ir.locals, 0, &[], &ir.body, want_debug);
+        main_slots = s;
+        if !left {
             let zero = b.ins().iconst(types::I32, 0);
             b.ins().return_(&[zero]);
         }
     })?;
+    if let Some(info) = main_info {
+        fdebug.push(debuginfo::FuncDebug::new(
+            main,
+            "runx_main".to_string(),
+            main_line,
+            0,
+            None,
+            &ir.locals,
+            &ir.local_names,
+            &main_slots,
+            info,
+        ));
+    }
+    g.debug = false;
 
     runtime::entry(&mut g, rt, main)?;
 
@@ -794,9 +982,35 @@ pub fn compile_object(ir: &IrModule, target: Target, opt: OptLevel) -> Result<Ve
     if target.os == Os::Linux {
         runtime::patch_linux_stubs(&mut product, target.arch, rt, main)?;
     }
+    if let Some(src) = debug {
+        let gdebug: Vec<debuginfo::GlobalDebug> = ir
+            .globals
+            .iter()
+            .zip(&globals)
+            .map(|(gl, id)| debuginfo::GlobalDebug {
+                name: gl.name.clone(),
+                ty: gl.ty,
+                symbol: product.data_symbol(*id),
+            })
+            .collect();
+        debuginfo::emit(&mut product, target, src, &fdebug, &gdebug)?;
+    }
     product
         .emit()
         .map_err(err("failed to write the object file"))
+}
+
+/// The line of the first statement (for the prologue of the entry point).
+fn first_line(body: &[Inst]) -> u32 {
+    let mut line = 1;
+    let mut found = false;
+    crate::ir::walk(body, &mut |i| {
+        if let (false, Inst::Line { line: l, .. }) = (found, i) {
+            line = *l;
+            found = true;
+        }
+    });
+    line
 }
 
 /// 呼叫後不會返回的函式（exit）之後，用 trap 結束目前的區塊。

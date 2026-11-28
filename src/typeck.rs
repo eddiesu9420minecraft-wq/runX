@@ -61,6 +61,8 @@ pub struct TFunction {
     pub ret: Type,
     pub locals: Vec<Local>,
     pub body: Vec<TStmt>,
+    /// Source line of the declaration (for debug information).
+    pub line: u32,
 }
 
 /// Where an assignment stores its value.
@@ -104,6 +106,19 @@ pub enum TStmt {
     },
     Break,
     Continue,
+    /// Source position of the next statement (only produced with
+    /// [`CheckOptions::lines`], for debug information).
+    Line {
+        line: u32,
+        col: u32,
+    },
+}
+
+/// Options of [`check_with`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CheckOptions {
+    /// Emit [`TStmt::Line`] markers before every statement.
+    pub lines: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -267,6 +282,7 @@ struct Checker {
     frame: Frame,
     errors: Vec<Diagnostic>,
     warnings: Vec<Diagnostic>,
+    opts: CheckOptions,
 }
 
 /// 不能拿來當函數名稱的保留字。
@@ -1007,6 +1023,13 @@ impl Checker {
                 break;
             }
             let (t, f) = self.stmt(s);
+            if self.opts.lines && t.is_some() {
+                let sp = s.span();
+                out.push(TStmt::Line {
+                    line: sp.line,
+                    col: sp.col,
+                });
+            }
             out.extend(t);
             flow = f;
             cause = match s {
@@ -1172,6 +1195,7 @@ impl Checker {
             ret,
             locals,
             body,
+            line: f.name.span.line,
         }
     }
 
@@ -1255,7 +1279,13 @@ fn backticked(items: &[&str]) -> String {
 
 /// 對整個程式做語意分析與型別檢查。
 pub fn check(program: &Program) -> Result<TypedProgram, Vec<Diagnostic>> {
+    check_with(program, CheckOptions::default())
+}
+
+/// Like [`check`], with options (e.g. line markers for debug information).
+pub fn check_with(program: &Program, opts: CheckOptions) -> Result<TypedProgram, Vec<Diagnostic>> {
     let mut c = Checker {
+        opts,
         loaded: Vec::new(),
         sigs: Vec::new(),
         fn_index: HashMap::new(),
@@ -1317,7 +1347,16 @@ pub fn check(program: &Program) -> Result<TypedProgram, Vec<Diagnostic>> {
     for item in &program.entry {
         match item {
             // `run_directive` saves and restores the `--main` frame itself.
-            EntryItem::Run(r) => body.extend(c.run_directive(&r.target)),
+            EntryItem::Run(r) => {
+                let t = c.run_directive(&r.target);
+                if c.opts.lines && t.is_some() {
+                    body.push(TStmt::Line {
+                        line: r.span.line,
+                        col: r.span.col,
+                    });
+                }
+                body.extend(t);
+            }
             EntryItem::Main(_) => {
                 c.context = Context::Main;
                 let (stmts, _) = c.stmts(&program.body);
@@ -1388,7 +1427,10 @@ mod tests {
         );
         assert_eq!(first_error("--run\n  io.print(1)\n--end"), ("E0203", 2, 3));
         // reserved for the future native UI runtime
-        assert_eq!(first_error("--init using ui\n--run\n--end"), ("E0229", 1, 14));
+        assert_eq!(
+            first_error("--init using ui\n--run\n--end"),
+            ("E0229", 1, 14)
+        );
         assert_eq!(
             first_error("--init using io\n--run\nui.window(\"x\")\n--end"),
             ("E0229", 3, 1)

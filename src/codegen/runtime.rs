@@ -787,6 +787,7 @@ pub(crate) fn entry(g: &mut Gen, rt: Rt, main: FuncId) -> Result<(), String> {
                 call(b, m, rt.exit_fn.unwrap_or(exit_process), &[code]);
                 b.ins().return_(&[]);
             })
+            .map(|_| ())
         }
         Os::MacOs => {
             let sig = g.sig(&[i32t, i64t, i64t], &[i32t]);
@@ -799,6 +800,7 @@ pub(crate) fn entry(g: &mut Gen, rt: Rt, main: FuncId) -> Result<(), String> {
                 let code = call(b, m, main, &[envp]).unwrap();
                 b.ins().return_(&[code]);
             })
+            .map(|_| ())
         }
     }
 }

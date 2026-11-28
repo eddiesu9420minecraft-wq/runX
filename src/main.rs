@@ -102,6 +102,25 @@ struct Opts {
     opt: Option<u8>,
     no_run: bool,
     json: bool,
+    /// `-g`: generate debug information (single-file mode).
+    debug_info: bool,
+    /// `--profile debug|release` / `--release`.
+    profile: Option<Profile>,
+    /// `fmt --check`
+    check: bool,
+    /// `fmt --stdin`
+    stdin: bool,
+    /// `lsp` / `dap`: `--stdio` (the only transport; accepted for editor compatibility).
+    stdio: bool,
+}
+
+/// Build profile of project mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Profile {
+    /// Opt-level 0, every local in a stack slot, PDB / DWARF; output in `build/debug/`.
+    Debug,
+    /// The `runx.toml` settings (the default).
+    Release,
 }
 
 fn parse_level(s: &str) -> Result<u8, String> {
@@ -139,6 +158,22 @@ fn parse_opts(args: &[String]) -> Result<Opts, String> {
             "-O" | "--opt-level" => o.opt = Some(parse_level(&value(arg)?)?),
             s if s.starts_with("-O") && s.len() == 3 => o.opt = Some(parse_level(&s[2..])?),
             "--no-run" => o.no_run = true,
+            "-g" => o.debug_info = true,
+            "--release" => o.profile = Some(Profile::Release),
+            "--profile" => {
+                o.profile = Some(match value(arg)?.as_str() {
+                    "debug" | "dev" => Profile::Debug,
+                    "release" => Profile::Release,
+                    other => {
+                        return Err(format!(
+                            "unknown profile `{other}` (expected debug or release)"
+                        ));
+                    }
+                })
+            }
+            "--check" => o.check = true,
+            "--stdin" => o.stdin = true,
+            "--stdio" => o.stdio = true,
             "--message-format" => match value(arg)?.as_str() {
                 "json" => o.json = true,
                 "human" => o.json = false,
@@ -211,13 +246,15 @@ fn compile_file(
     src: &Path,
     target: Target,
     level: u8,
+    debug_info: bool,
 ) -> Result<(Vec<u8>, runx::ir::IrModule, Duration), Failure> {
     let opt = OptLevel::from_level(level).expect("validated optimization level");
     let source = std::fs::read_to_string(src)
         .map_err(|e| format!("cannot read `{}`: {e}", src.display()))?;
     let file = src.display().to_string();
     let started = Instant::now();
-    let (result, times) = runx::compile_timed(&source);
+    let (result, times) =
+        runx::compile_timed_with(&source, runx::CompileOptions { debug: debug_info });
     let ms = |d: Option<Duration>| d.map(log::duration).unwrap_or_else(|| "-".into());
     vlog!(
         Build,
@@ -267,7 +304,27 @@ fn compile_file(
         );
     }
     let cg_start = Instant::now();
-    let object = codegen::compile_object(&ir, target, opt)?;
+    let debug_src = if debug_info {
+        Some(codegen::debuginfo::DebugSource {
+            path: runx::absolute_path(src),
+            text: source.as_bytes().to_vec(),
+            comp_dir: current_dir()?,
+        })
+    } else {
+        None
+    };
+    let object = codegen::compile_object_with(&ir, target, opt, debug_src.as_ref())?;
+    if debug_info {
+        vlog!(
+            Build,
+            "Debug information: {}",
+            if target.os == runx::target::Os::Windows {
+                "CodeView (PDB)"
+            } else {
+                "DWARF 4"
+            }
+        );
+    }
     vlog!(
         Build,
         "Generated {} object code for {} in {}",
@@ -296,13 +353,14 @@ fn link_and_verify(
     exe: &Path,
     target: Target,
     linker: Option<&str>,
+    debug_info: bool,
 ) -> Result<(String, Duration), Failure> {
     let obj_path = temp_object(target);
     std::fs::write(&obj_path, object)
         .map_err(|e| format!("cannot write temporary object file: {e}"))?;
     debug!("Temporary object file: {}", obj_path.display());
     let start = Instant::now();
-    let result = linker::link(&obj_path, exe, target, linker);
+    let result = linker::link_with(&obj_path, exe, target, linker, debug_info);
     let link_time = start.elapsed();
     let _ = std::fs::remove_file(&obj_path);
     let info = result?;
@@ -365,7 +423,13 @@ fn cmd_single(o: Opts) -> CmdResult {
         Some(t) => t,
         None => Target::host().ok_or("cannot detect the host platform; pass `--target`")?,
     };
-    let level = o.opt.unwrap_or(1);
+    if o.profile.is_some() {
+        return Err(
+            "`--profile` / `--release` are for project mode; use `-g` and `-O` for a single file"
+                .into(),
+        );
+    }
+    let level = o.opt.unwrap_or(if o.debug_info { 0 } else { 1 });
     let opt = OptLevel::from_level(level).unwrap();
     let emit = o.emit.unwrap_or(Emit::Exe);
 
@@ -404,7 +468,7 @@ fn cmd_single(o: Opts) -> CmdResult {
         target_label(target),
         opt_label(opt, level)
     );
-    let (object, _, compile_time) = compile_file(&input, target, level)?;
+    let (object, _, compile_time) = compile_file(&input, target, level, o.debug_info)?;
     let stem = input
         .file_stem()
         .unwrap_or_default()
@@ -428,7 +492,8 @@ fn cmd_single(o: Opts) -> CmdResult {
     let exe = o
         .output
         .unwrap_or_else(|| input.with_file_name(format!("{stem}{}", target.exe_suffix())));
-    let (hash, link_time) = link_and_verify(object, &exe, target, o.linker.as_deref())?;
+    let (hash, link_time) =
+        link_and_verify(object, &exe, target, o.linker.as_deref(), o.debug_info)?;
     ok!(
         "Built {}: {}, {} total (compile {}, link {})",
         shown(&exe),
@@ -532,9 +597,18 @@ fn cmd_build(o: Opts, force_run: bool) -> CmdResult {
     if force_run && o.no_run {
         return Err("`runxc run` cannot be combined with `--no-run`".into());
     }
+    if o.debug_info {
+        return Err("use `--profile debug` in project mode (`-g` is for a single file)".into());
+    }
     let mut p = load_project()?;
     if let Some(t) = o.target {
         p.target = t;
+    }
+    let profile = o.profile.unwrap_or(Profile::Release);
+    let debug_info = profile == Profile::Debug;
+    if debug_info {
+        p.opt_level = 0;
+        p.output = p.debug_output();
     }
     if let Some(level) = o.opt {
         p.opt_level = level;
@@ -542,22 +616,32 @@ fn cmd_build(o: Opts, force_run: bool) -> CmdResult {
 
     let started = Instant::now();
     build!(
-        "Compiling {} v{} ({}) for {}, {}",
+        "Compiling {} v{} ({}) for {}, {}{}",
         p.name,
         p.version,
         shown(&p.entry),
         target_label(p.target),
-        opt_label(p.opt(), p.opt_level)
+        opt_label(p.opt(), p.opt_level),
+        if debug_info { ", debug profile" } else { "" }
     );
     // On a compile error we stop here: an old executable is never run.
-    let (object, _, compile_time) = compile_file(&p.entry, p.target, p.opt_level)?;
+    let (object, _, compile_time) = compile_file(&p.entry, p.target, p.opt_level, debug_info)?;
     if let Some(dir) = p.output.parent() {
         std::fs::create_dir_all(dir)
             .map_err(|e| format!("cannot create `{}`: {e}", dir.display()))?;
     }
-    let (hash, link_time) = link_and_verify(object, &p.output, p.target, o.linker.as_deref())?;
+    let (hash, link_time) =
+        link_and_verify(object, &p.output, p.target, o.linker.as_deref(), debug_info)?;
     artifact::write_record(&p.output, &hash)
         .map_err(|e| format!("cannot write the SHA-256 record: {e}"))?;
+    let pdb = linker::pdb_path(&p.output);
+    if debug_info && p.target.os == runx::target::Os::Windows && pdb.is_file() {
+        let bytes =
+            std::fs::read(&pdb).map_err(|e| format!("cannot read `{}`: {e}", pdb.display()))?;
+        artifact::write_record(&pdb, &artifact::sha256_hex(&bytes))
+            .map_err(|e| format!("cannot write the SHA-256 record: {e}"))?;
+        vlog!(Info, "Debug symbols: {} ({})", shown(&pdb), file_size(&pdb));
+    }
     ok!(
         "Built {}: {}, {} total (compile {}, link {})",
         shown(&p.output),
@@ -621,21 +705,57 @@ fn cmd_clean(o: Opts) -> CmdResult {
         return Err("usage: runxc clean".into());
     }
     let p = load_project()?;
-    let exe = &p.output;
-    let record = artifact::record_path(exe);
     let root = std::fs::canonicalize(&p.root)
         .map_err(|e| format!("cannot resolve the project directory: {e}"))?;
+    let debug_exe = p.debug_output();
+    // Release output, debug output and its PDB: each is deleted only when it has a
+    // runxc SHA-256 record and still matches it.
+    let candidates = [
+        p.output.clone(),
+        debug_exe.clone(),
+        linker::pdb_path(&debug_exe),
+    ];
+    let mut removed = Vec::new();
+    let mut any = false;
+    for exe in &candidates {
+        if artifact::read_record(exe).is_some() {
+            any = true;
+            removed.extend(clean_one(&root, exe)?);
+        }
+    }
+    // dsymutil's bundle: only when it holds DWARF for the executable just removed.
+    let dsym = linker::dsym_path(&debug_exe);
+    let dsym_dwarf = dsym
+        .join("Contents")
+        .join("Resources")
+        .join("DWARF")
+        .join(debug_exe.file_name().unwrap_or_default());
+    if !debug_exe.exists() && dsym_dwarf.is_file() && std::fs::remove_dir_all(&dsym).is_ok() {
+        removed.push(dsym.display().to_string());
+    }
+    if !any {
+        info!(
+            "Nothing to clean (no runxc build record at {})",
+            artifact::record_path(&p.output).display()
+        );
+        return Ok(0);
+    }
+    for r in &removed {
+        ok!("Removed {r}");
+    }
+    Ok(0)
+}
+
+/// Delete one recorded build artifact (and its record); returns what was removed.
+fn clean_one(root: &Path, exe: &Path) -> Result<Vec<String>, Failure> {
+    let record = artifact::record_path(exe);
     let inside = |path: &Path| {
         path.parent()
             .and_then(|d| std::fs::canonicalize(d).ok())
-            .is_some_and(|d| d.starts_with(&root))
+            .is_some_and(|d| d.starts_with(root))
     };
     let Some((hash, name)) = artifact::read_record(exe) else {
-        info!(
-            "Nothing to clean (no runxc build record at {})",
-            record.display()
-        );
-        return Ok(0);
+        return Ok(Vec::new());
     };
     if !inside(exe) {
         return Err(format!(
@@ -678,10 +798,7 @@ fn cmd_clean(o: Opts) -> CmdResult {
             removed.push(dir.display().to_string());
         }
     }
-    for r in &removed {
-        ok!("Removed {r}");
-    }
-    Ok(0)
+    Ok(removed)
 }
 
 fn json_escape(s: &str) -> String {
@@ -766,6 +883,10 @@ fn main() -> ExitCode {
     if args.iter().any(|a| a == "-V" || a == "--version") {
         println!("runxc {VERSION} (runX v{VERSION}, backend: Cranelift)");
         return ExitCode::SUCCESS;
+    }
+    // Protocol servers own stdin / stdout: no logging setup, no option parsing.
+    if let Some("dap") = args.first().map(String::as_str) {
+        std::process::exit(runx::dap::run())
     }
     if let Err(e) = init_logging(&args) {
         error!("{e}");

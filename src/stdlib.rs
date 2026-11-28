@@ -15,7 +15,10 @@ pub const RESERVED_LIBRARIES: &[(&str, &str)] = &[(
 
 /// 保留函式庫的說明；不是保留名稱時回傳 `None`。
 pub fn reserved_library(name: &str) -> Option<&'static str> {
-    RESERVED_LIBRARIES.iter().find(|(n, _)| *n == name).map(|(_, why)| *why)
+    RESERVED_LIBRARIES
+        .iter()
+        .find(|(n, _)| *n == name)
+        .map(|(_, why)| *why)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

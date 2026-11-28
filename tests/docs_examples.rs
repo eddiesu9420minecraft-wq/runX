@@ -38,11 +38,18 @@ fn tutorial_examples_compile() {
     for doc in ["docs/tutorial.md", "docs/tutorial.en.md"] {
         let md = std::fs::read_to_string(root.join(doc)).unwrap();
         let blocks = rux_blocks(&md);
-        assert!(blocks.len() >= 7, "{doc}: expected the tutorial's code blocks, found {}", blocks.len());
+        assert!(
+            blocks.len() >= 7,
+            "{doc}: expected the tutorial's code blocks, found {}",
+            blocks.len()
+        );
         for (line, src) in blocks {
             let f = dir.join(format!("block{checked}.rux"));
             std::fs::write(&f, &src).unwrap();
-            let o = Command::new(RUNXC).args(["check", f.to_str().unwrap(), "--no-color"]).output().unwrap();
+            let o = Command::new(RUNXC)
+                .args(["check", f.to_str().unwrap(), "--no-color"])
+                .output()
+                .unwrap();
             assert!(
                 o.status.success(),
                 "{doc}:{line}: example does not compile:\n{src}\n{}",
@@ -77,7 +84,16 @@ fn tutorial_examples_run_with_the_documented_output() {
         let f = dir.join(format!("run{i}.rux"));
         let exe = dir.join(format!("run{i}{}", std::env::consts::EXE_SUFFIX));
         std::fs::write(&f, src).unwrap();
-        let o = Command::new(RUNXC).args([f.to_str().unwrap(), "-o", exe.to_str().unwrap(), "--quiet", "--no-color"]).output().unwrap();
+        let o = Command::new(RUNXC)
+            .args([
+                f.to_str().unwrap(),
+                "-o",
+                exe.to_str().unwrap(),
+                "--quiet",
+                "--no-color",
+            ])
+            .output()
+            .unwrap();
         if !o.status.success() {
             let err = String::from_utf8_lossy(&o.stderr);
             if err.contains("no linker found") {

@@ -9,6 +9,7 @@
 pub mod artifact;
 pub mod ast;
 pub mod codegen;
+pub mod dap;
 pub mod diagnostic;
 pub mod ir;
 pub mod lexer;
@@ -16,6 +17,7 @@ pub mod linker;
 pub mod log;
 pub mod parser;
 pub mod project;
+pub mod rpc;
 pub mod stdlib;
 pub mod target;
 pub mod typeck;
@@ -26,6 +28,19 @@ pub use target::Target;
 
 /// runX 語言版本。
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// An absolute, normalized path without the Windows verbatim (`\\?\`) prefix (what debuggers
+/// and editors compare source paths against).
+pub fn absolute_path(p: &std::path::Path) -> std::path::PathBuf {
+    let abs = std::fs::canonicalize(p)
+        .or_else(|_| std::path::absolute(p))
+        .unwrap_or_else(|_| p.to_path_buf());
+    let s = abs.to_string_lossy();
+    match s.strip_prefix(r"\\?\") {
+        Some(rest) if !rest.starts_with("UNC") => std::path::PathBuf::from(rest),
+        _ => abs,
+    }
+}
 
 /// 前端的編譯結果。
 #[derive(Debug)]
@@ -42,6 +57,13 @@ pub fn compile(source: &str) -> Result<Compiled, Vec<Diagnostic>> {
     compile_timed(source).0
 }
 
+/// Front-end options.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CompileOptions {
+    /// Keep source positions in the IR (`Inst::Line`) for debug information.
+    pub debug: bool,
+}
+
 /// Measured duration of each front-end phase (phases that did not run stay `None`).
 #[derive(Debug, Default, Clone, Copy)]
 pub struct PhaseTimes {
@@ -55,6 +77,14 @@ pub struct PhaseTimes {
 
 /// Like [`compile`], also returning the real time spent in each phase.
 pub fn compile_timed(source: &str) -> (Result<Compiled, Vec<Diagnostic>>, PhaseTimes) {
+    compile_timed_with(source, CompileOptions::default())
+}
+
+/// Like [`compile_timed`], with options.
+pub fn compile_timed_with(
+    source: &str,
+    opts: CompileOptions,
+) -> (Result<Compiled, Vec<Diagnostic>>, PhaseTimes) {
     use std::time::Instant;
     let mut t = PhaseTimes::default();
     let start = Instant::now();
@@ -74,7 +104,7 @@ pub fn compile_timed(source: &str) -> (Result<Compiled, Vec<Diagnostic>>, PhaseT
     };
     let warnings = program.warnings.clone();
     let start = Instant::now();
-    let typed = typeck::check(&program);
+    let typed = typeck::check_with(&program, typeck::CheckOptions { lines: opts.debug });
     t.check = Some(start.elapsed());
     match typed {
         Ok(typed) => {
