@@ -90,11 +90,19 @@
         { "match": "\\b(if|else)\\b", "name": "keyword.control.conditional.runx" },
         { "match": "\\b(while|for|in)\\b", "name": "keyword.control.loop.runx" },
         { "match": "\\b(break|continue)\\b", "name": "keyword.control.flow.runx" },
+        { "match": "\\b(const|extern)\\b", "name": "storage.modifier.runx" },
+        {
+          "match": "\\b(struct)\\s+([\\p{L}_][\\p{L}\\p{N}_]*)",
+          "captures": {
+            "1": { "name": "storage.type.struct.runx" },
+            "2": { "name": "entity.name.type.struct.runx" }
+          }
+        },
         { "match": "\\b(true|false)\\b", "name": "constant.language.boolean.runx" },
         { "match": "->", "name": "keyword.operator.arrow.runx" },
         { "match": "\\.\\.=?", "name": "keyword.operator.range.runx" },
         {
-          "match": "\\b(io|string|shell)(\\.)([\\p{L}_][\\p{L}\\p{N}_]*)",
+          "match": "\\b(io|string|shell|array)(\\.)([\\p{L}_][\\p{L}\\p{N}_]*)",
           "captures": {
             "1": { "name": "support.class.library.runx" },
             "2": { "name": "punctuation.accessor.runx" },
@@ -117,7 +125,8 @@
         { "match": "[+\\-*/%]=", "name": "keyword.operator.assignment.compound.runx" },
         { "match": "[+\\-*/%]", "name": "keyword.operator.arithmetic.runx" },
         { "match": "=", "name": "keyword.operator.assignment.runx" },
-        { "match": "[{}]", "name": "punctuation.section.block.runx" }
+        { "match": "[{}]", "name": "punctuation.section.block.runx" },
+        { "match": "[\\[\\]]", "name": "punctuation.section.brackets.runx" }
       ]
     },
     "string": {
