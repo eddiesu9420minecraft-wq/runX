@@ -247,6 +247,14 @@ pub fn builtin_detail(library: &str, function: &str) -> Option<&'static str> {
         ("io", "print") => "io.print(x: int | bool | string)  — print x and a newline",
         ("io", "write") => "io.write(x: int | bool | string)  — print x without a newline",
         ("string", "len") => "string.len(s: string) -> int  — length in UTF-8 bytes",
+        ("string", "concat") => "string.concat(a: string, b: string) -> string  — a followed by b",
+        ("string", "byte") => {
+            "string.byte(s: string, i: int) -> int  — the byte at index i (0–255)"
+        }
+        ("string", "slice") => {
+            "string.slice(s: string, start: int, end: int) -> string  — bytes start..end"
+        }
+        ("string", "from_int") => "string.from_int(n: int) -> string  — decimal text of n",
         ("shell", "shell") | ("", "shell") => {
             "shell(command: string) -> int  — run a shell command at run time, return its exit code"
         }

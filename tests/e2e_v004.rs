@@ -379,3 +379,31 @@ fn structs_fields_nesting_and_references() {
         ]
     );
 }
+
+#[test]
+fn string_library() {
+    let d = dir("strings");
+    write(
+        &d,
+        "main.rux",
+        &std::fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("examples")
+                .join("strings.rux"),
+        )
+        .unwrap(),
+    );
+    assert_eq!(
+        build_run(&d),
+        "runX\n65\nworld\n0\n-9223372036854775808\n1234567\ncba\ntrue\n"
+    );
+    write(
+        &d,
+        "bad.rux",
+        "--init using string\n--main\n    int b = string.byte(\"ab\", 2)\n--end\n",
+    );
+    assert!(runxc(&d, &["bad.rux", "--quiet"]).status.success());
+    let r = Command::new(exe(&d, "bad")).output().unwrap();
+    assert_eq!(r.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&r.stderr).contains("index out of bounds"));
+}

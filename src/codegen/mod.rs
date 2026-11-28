@@ -370,6 +370,44 @@ impl FnState<'_> {
         self.regs[r][0]
     }
 
+    /// Copy `n` bytes from `src` to `dst`.
+    fn copy_bytes(b: &mut FunctionBuilder, dst: Value, src: Value, n: Value) {
+        let i64t = types::I64;
+        let head = b.create_block();
+        let body = b.create_block();
+        let done = b.create_block();
+        b.append_block_param(head, i64t);
+        let zero = b.ins().iconst(i64t, 0);
+        b.ins().jump(head, &[zero.into()]);
+        b.switch_to_block(head);
+        let k = b.block_params(head)[0];
+        let more = b.ins().icmp(IntCC::SignedLessThan, k, n);
+        b.ins().brif(more, body, &[], done, &[]);
+        b.switch_to_block(body);
+        let s = b.ins().iadd(src, k);
+        let d = b.ins().iadd(dst, k);
+        let byte = b.ins().uload8(i64t, runtime::flags(), s, 0);
+        b.ins().istore8(runtime::flags(), byte, d, 0);
+        let k1 = b.ins().iadd_imm_s(k, 1);
+        b.ins().jump(head, &[k1.into()]);
+        b.switch_to_block(done);
+    }
+
+    /// Fail with "index out of bounds" unless `cond` holds.
+    fn check(&self, b: &mut FunctionBuilder, m: &mut ObjectModule, cond: Value) {
+        let ok = b.create_block();
+        let fail = b.create_block();
+        b.ins().brif(cond, ok, &[], fail, &[]);
+        b.switch_to_block(fail);
+        self.fail_with(
+            b,
+            m,
+            self.cx.rt.index_msg.expect("index message"),
+            runtime::INDEX_MSG.len(),
+        );
+        b.switch_to_block(ok);
+    }
+
     /// A run-time error: print `msg` to stderr and exit with code 1.
     fn fail_with(&self, b: &mut FunctionBuilder, m: &mut ObjectModule, msg: DataId, len: usize) {
         let rt = self.cx.rt;
@@ -833,6 +871,97 @@ impl FnState<'_> {
             Inst::StrLen { dst, src } => {
                 self.regs.insert(*dst, vec![self.regs[src][1]]);
             }
+            Inst::StrConcat { dst, a, b: bb } => {
+                let (pa, la) = (self.regs[a][0], self.regs[a][1]);
+                let (pb, lb) = (self.regs[bb][0], self.regs[bb][1]);
+                let len = b.ins().iadd(la, lb);
+                // The memory is zero-filled, so the result ends with NUL.
+                let size = b.ins().iadd_imm_s(len, 1);
+                let p = self.alloc(b, m, size);
+                Self::copy_bytes(b, p, pa, la);
+                let second = b.ins().iadd(p, la);
+                Self::copy_bytes(b, second, pb, lb);
+                self.regs.insert(*dst, vec![p, len]);
+            }
+            Inst::StrByte { dst, src, index } => {
+                let (p, len) = (self.regs[src][0], self.regs[src][1]);
+                let i = self.val(index);
+                let inside = b.ins().icmp(IntCC::UnsignedLessThan, i, len);
+                self.check(b, m, inside);
+                let at = b.ins().iadd(p, i);
+                let v = b.ins().uload8(i64t, runtime::flags(), at, 0);
+                self.regs.insert(*dst, vec![v]);
+            }
+            Inst::StrSlice {
+                dst,
+                src,
+                start,
+                end,
+            } => {
+                let (p, len) = (self.regs[src][0], self.regs[src][1]);
+                let (s0, e0) = (self.val(start), self.val(end));
+                // 0 <= start <= end <= len (unsigned compares reject negatives).
+                let a_ok = b.ins().icmp(IntCC::UnsignedLessThanOrEqual, s0, e0);
+                let b_ok = b.ins().icmp(IntCC::UnsignedLessThanOrEqual, e0, len);
+                let ok = b.ins().band(a_ok, b_ok);
+                self.check(b, m, ok);
+                let n = b.ins().isub(e0, s0);
+                let size = b.ins().iadd_imm_s(n, 1);
+                let out = self.alloc(b, m, size);
+                let from = b.ins().iadd(p, s0);
+                Self::copy_bytes(b, out, from, n);
+                self.regs.insert(*dst, vec![out, n]);
+            }
+            Inst::IntToStr { dst, src } => {
+                // Digits are written backwards into a 24-byte buffer, then copied.
+                let v = self.val(src);
+                let size = b.ins().iconst(i64t, 24);
+                let buf = self.alloc(b, m, size);
+                let neg = b.ins().icmp_imm_s(IntCC::SignedLessThan, v, 0);
+                // |v| as unsigned (i64::MIN stays 2^63, which is correct unsigned).
+                let negv = b.ins().ineg(v);
+                let mag = b.ins().select(neg, negv, v);
+                let head = b.create_block();
+                let body = b.create_block();
+                let done = b.create_block();
+                b.append_block_param(head, i64t); // remaining value
+                b.append_block_param(head, i64t); // write position
+                b.append_block_param(done, i64t); // first digit
+                let pos0 = b.ins().iconst(i64t, 23);
+                b.ins().jump(head, &[mag.into(), pos0.into()]);
+                b.switch_to_block(head);
+                let (x, pos) = (b.block_params(head)[0], b.block_params(head)[1]);
+                b.ins().jump(body, &[]);
+                b.switch_to_block(body);
+                let q = b.ins().udiv_imm_u(x, 10);
+                let q10 = b.ins().imul_imm_s(q, 10);
+                let digit = b.ins().isub(x, q10);
+                let ch = b.ins().iadd_imm_s(digit, b'0' as i64);
+                let pos1 = b.ins().iadd_imm_s(pos, -1);
+                let at = b.ins().iadd(buf, pos1);
+                b.ins().istore8(runtime::flags(), ch, at, 0);
+                let more = b.ins().icmp_imm_s(IntCC::NotEqual, q, 0);
+                b.ins()
+                    .brif(more, head, &[q.into(), pos1.into()], done, &[pos1.into()]);
+                b.switch_to_block(done);
+                let mut first = b.block_params(done)[0];
+                let sign = b.create_block();
+                let fin = b.create_block();
+                b.append_block_param(fin, i64t);
+                b.ins().brif(neg, sign, &[], fin, &[first.into()]);
+                b.switch_to_block(sign);
+                let p2 = b.ins().iadd_imm_s(first, -1);
+                let at = b.ins().iadd(buf, p2);
+                let minus = b.ins().iconst(i64t, b'-' as i64);
+                b.ins().istore8(runtime::flags(), minus, at, 0);
+                b.ins().jump(fin, &[p2.into()]);
+                b.switch_to_block(fin);
+                first = b.block_params(fin)[0];
+                let ptr = b.ins().iadd(buf, first);
+                let end = b.ins().iconst(i64t, 23);
+                let len = b.ins().isub(end, first);
+                self.regs.insert(*dst, vec![ptr, len]);
+            }
             Inst::Call { dst, func, args } => {
                 let external = self.cx.ir.functions[*func].external.is_some();
                 let argv: Vec<Value> = args
@@ -1034,6 +1163,10 @@ impl Uses {
                 Inst::Shell { .. } => u.shell = true,
                 Inst::ExitOnFailure { .. } => u.exit_on_failure = true,
                 Inst::StructNew { .. }
+                | Inst::StrConcat { .. }
+                | Inst::StrByte { .. }
+                | Inst::StrSlice { .. }
+                | Inst::IntToStr { .. }
                 | Inst::ArrayNew { .. }
                 | Inst::ArrayFill { .. }
                 | Inst::ArrayGet { .. }

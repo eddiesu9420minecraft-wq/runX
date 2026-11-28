@@ -171,6 +171,30 @@ pub enum Inst {
         dst: VReg,
         src: VReg,
     },
+    /// `a` followed by `b` (a new heap string).
+    StrConcat {
+        dst: VReg,
+        a: VReg,
+        b: VReg,
+    },
+    /// Byte `index` of `src` (bounds-checked).
+    StrByte {
+        dst: VReg,
+        src: VReg,
+        index: VReg,
+    },
+    /// Bytes `start..end` of `src` (bounds-checked, a new heap string).
+    StrSlice {
+        dst: VReg,
+        src: VReg,
+        start: VReg,
+        end: VReg,
+    },
+    /// Decimal text of an int (a new heap string).
+    IntToStr {
+        dst: VReg,
+        src: VReg,
+    },
     /// 呼叫第 `func` 個自訂函數
     Call {
         dst: Option<VReg>,
@@ -673,6 +697,39 @@ impl FnLowerer<'_> {
                     Builtin::StringLen => {
                         let dst = self.vreg(IrType::I64);
                         self.emit(Inst::StrLen { dst, src: arg });
+                        Some(dst)
+                    }
+                    Builtin::StringConcat => {
+                        let b = self.value(&args[1]);
+                        let dst = self.vreg(IrType::Str);
+                        self.emit(Inst::StrConcat { dst, a: arg, b });
+                        Some(dst)
+                    }
+                    Builtin::StringByte => {
+                        let index = self.value(&args[1]);
+                        let dst = self.vreg(IrType::I64);
+                        self.emit(Inst::StrByte {
+                            dst,
+                            src: arg,
+                            index,
+                        });
+                        Some(dst)
+                    }
+                    Builtin::StringSlice => {
+                        let start = self.value(&args[1]);
+                        let end = self.value(&args[2]);
+                        let dst = self.vreg(IrType::Str);
+                        self.emit(Inst::StrSlice {
+                            dst,
+                            src: arg,
+                            start,
+                            end,
+                        });
+                        Some(dst)
+                    }
+                    Builtin::StringFromInt => {
+                        let dst = self.vreg(IrType::Str);
+                        self.emit(Inst::IntToStr { dst, src: arg });
                         Some(dst)
                     }
                     Builtin::Shell => {
@@ -1217,6 +1274,17 @@ fn fmt_body(
                 writeln!(f, "write.i64 {src}{}", if *newline { ", nl" } else { "" })?
             }
             Inst::StrLen { dst, src } => writeln!(f, "{dst}: i64 = str.len {src}")?,
+            Inst::StrConcat { dst, a, b } => writeln!(f, "{dst}: str = str.concat {a}, {b}")?,
+            Inst::StrByte { dst, src, index } => {
+                writeln!(f, "{dst}: i64 = str.byte {src}[{index}]")?
+            }
+            Inst::StrSlice {
+                dst,
+                src,
+                start,
+                end,
+            } => writeln!(f, "{dst}: str = str.slice {src}[{start}..{end}]")?,
+            Inst::IntToStr { dst, src } => writeln!(f, "{dst}: str = str.from_int {src}")?,
             Inst::Call { dst, func, args } => {
                 let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
                 let callee = &m.functions[*func].name;
