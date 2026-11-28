@@ -114,6 +114,92 @@ pub enum TStmt {
     },
 }
 
+/// What kind of thing a name refers to (for editors: hover, go to definition, …).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SymKind {
+    Function,
+    Global,
+    Param,
+    Local,
+    /// A `for` loop variable (read-only).
+    LoopVar,
+    /// A standard library (`io`, `string`, `shell`).
+    Library,
+    /// A standard library function (`io.print`, `shell`).
+    Builtin,
+}
+
+/// A definition: user code (`span` is the name) or the standard library (`span` None).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SymDef {
+    pub name: String,
+    pub kind: SymKind,
+    pub span: Option<Span>,
+    /// Type (`int`) or signature (`add(int a, int b) -> int`).
+    pub detail: String,
+    /// Enclosing function name, `--main`, or "" for top-level definitions.
+    pub container: String,
+}
+
+/// Every definition and every resolved use of a name, recorded during type checking.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SymbolIndex {
+    pub defs: Vec<SymDef>,
+    /// (span of a use, index into `defs`)
+    pub refs: Vec<(Span, usize)>,
+}
+
+impl SymbolIndex {
+    fn contains(span: Span, line: u32, col: u32) -> bool {
+        span.line == line && col >= span.col && col < span.col + span.len
+    }
+
+    /// The definition referred to (or defined) at a 1-based line / character column.
+    pub fn at(&self, line: u32, col: u32) -> Option<usize> {
+        if let Some((_, d)) = self
+            .refs
+            .iter()
+            .find(|(s, _)| Self::contains(*s, line, col))
+        {
+            return Some(*d);
+        }
+        self.defs
+            .iter()
+            .position(|d| d.span.is_some_and(|s| Self::contains(s, line, col)))
+    }
+
+    /// The span at a position (a use or a definition name).
+    pub fn span_at(&self, line: u32, col: u32) -> Option<Span> {
+        self.refs
+            .iter()
+            .map(|(s, _)| *s)
+            .chain(self.defs.iter().filter_map(|d| d.span))
+            .find(|s| Self::contains(*s, line, col))
+    }
+
+    /// All uses of definition `def` (not including the definition itself).
+    pub fn uses(&self, def: usize) -> Vec<Span> {
+        self.refs
+            .iter()
+            .filter(|(_, d)| *d == def)
+            .map(|(s, _)| *s)
+            .collect()
+    }
+}
+
+/// Description of a standard library function for hover / completion.
+pub fn builtin_detail(library: &str, function: &str) -> Option<&'static str> {
+    Some(match (library, function) {
+        ("io", "print") => "io.print(x: int | bool | string)  — print x and a newline",
+        ("io", "write") => "io.write(x: int | bool | string)  — print x without a newline",
+        ("string", "len") => "string.len(s: string) -> int  — length in UTF-8 bytes",
+        ("shell", "shell") | ("", "shell") => {
+            "shell(command: string) -> int  — run a shell command at run time, return its exit code"
+        }
+        _ => return None,
+    })
+}
+
 /// Options of [`check_with`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CheckOptions {
@@ -266,6 +352,8 @@ struct Frame {
     /// Innermost scope last.
     scopes: Vec<HashMap<String, usize>>,
     locals: Vec<Local>,
+    /// Symbol index definition of each local (`usize::MAX`: none).
+    defs: Vec<usize>,
     /// `for` loop variables (read-only).
     readonly: Vec<usize>,
     loop_depth: usize,
@@ -283,6 +371,15 @@ struct Checker {
     errors: Vec<Diagnostic>,
     warnings: Vec<Diagnostic>,
     opts: CheckOptions,
+    index: SymbolIndex,
+    /// Definition of each function signature (same order as `sigs`).
+    fn_defs: Vec<usize>,
+    /// Definition of each global (by `globals` index).
+    global_defs: HashMap<usize, usize>,
+    /// Definitions of standard library names (`io`, `io.print`).
+    lib_defs: HashMap<String, usize>,
+    /// Name of what is being checked (function name, `--main`, `--run`).
+    container: String,
 }
 
 /// 不能拿來當函數名稱的保留字。
@@ -351,12 +448,85 @@ impl Checker {
         std::mem::replace(&mut self.frame, old.1).locals
     }
 
+    fn add_def(&mut self, name: &str, kind: SymKind, span: Option<Span>, detail: String) -> usize {
+        let container = match kind {
+            SymKind::Function | SymKind::Global | SymKind::Library | SymKind::Builtin => {
+                String::new()
+            }
+            _ => self.container.clone(),
+        };
+        self.index.defs.push(SymDef {
+            name: name.to_string(),
+            kind,
+            span,
+            detail,
+            container,
+        });
+        self.index.defs.len() - 1
+    }
+
+    /// Record the definition of local `id` (a parameter, variable or loop variable).
+    fn record_local(&mut self, id: usize, name: &Ident, kind: SymKind) {
+        let ty = self.frame.locals[id].ty;
+        let d = self.add_def(&name.name, kind, Some(name.span), ty.to_string());
+        self.frame.defs[id] = d;
+    }
+
+    fn add_ref(&mut self, span: Span, def: usize) {
+        if def != usize::MAX {
+            self.index.refs.push((span, def));
+        }
+    }
+
+    fn ref_place(&mut self, place: Place, span: Span) {
+        let d = match place {
+            Place::Local(id) => self.frame.defs.get(id).copied(),
+            Place::Global(id) => self.global_defs.get(&id).copied(),
+        };
+        if let Some(d) = d {
+            self.add_ref(span, d);
+        }
+    }
+
+    /// Definition of a standard library name (`io`, or `io.print` with `function`).
+    fn lib_def(&mut self, library: &str, function: Option<&str>) -> usize {
+        let key = match function {
+            Some(f) => format!("{library}.{f}"),
+            None => library.to_string(),
+        };
+        if let Some(d) = self.lib_defs.get(&key) {
+            return *d;
+        }
+        let (kind, detail) = match function {
+            Some(f) => (
+                SymKind::Builtin,
+                builtin_detail(library, f).unwrap_or("").to_string(),
+            ),
+            None => (
+                SymKind::Library,
+                format!(
+                    "library `{library}`: {}",
+                    stdlib::functions_of(library).join(", ")
+                ),
+            ),
+        };
+        let name = if library.is_empty() {
+            function.unwrap_or("").to_string()
+        } else {
+            key.clone()
+        };
+        let d = self.add_def(&name, kind, None, detail);
+        self.lib_defs.insert(key, d);
+        d
+    }
+
     fn declare_local(&mut self, name: &str, ty: Type) -> usize {
         let id = self.frame.locals.len();
         self.frame.locals.push(Local {
             name: name.to_string(),
             ty,
         });
+        self.frame.defs.push(usize::MAX);
         self.frame
             .scopes
             .last_mut()
@@ -494,6 +664,8 @@ impl Checker {
     /// `name(args)`：自訂函數，或不需前綴的函式庫函式（`shell`）。
     fn fn_call(&mut self, function: &Ident, args: &[Expr], span: Span) -> Option<TExpr> {
         if let Some(&id) = self.fn_index.get(&function.name) {
+            let d = self.fn_defs[id];
+            self.add_ref(function.span, d);
             let params: Vec<Param> = self.sigs[id]
                 .params
                 .iter()
@@ -511,6 +683,8 @@ impl Checker {
             });
         }
         if let Some((lib, sig)) = stdlib::lookup_global(&function.name) {
+            let d = self.lib_def("", Some(&function.name));
+            self.add_ref(function.span, d);
             if !self.is_loaded(lib) {
                 self.err_help(
                     "E0203",
@@ -617,7 +791,10 @@ impl Checker {
                 ty: Type::Str,
             }),
             ExprKind::Var(name) => match self.lookup(name) {
-                Some(place) => Some(self.place_expr(place)),
+                Some(place) => {
+                    self.ref_place(place, e.span);
+                    Some(self.place_expr(place))
+                }
                 None => {
                     self.unknown_variable(name, e.span);
                     None
@@ -674,6 +851,14 @@ impl Checker {
                 args,
             } => {
                 let lib = library.name.as_str();
+                if stdlib::LIBRARIES.contains(&lib) {
+                    let d = self.lib_def(lib, None);
+                    self.add_ref(library.span, d);
+                    if stdlib::lookup(lib, &function.name).is_some() {
+                        let d = self.lib_def(lib, Some(&function.name));
+                        self.add_ref(function.span, d);
+                    }
+                }
                 if let Some(why) = stdlib::reserved_library(lib) {
                     self.err("E0229", format!("library `{lib}` is {why}"), library.span);
                     return None;
@@ -801,6 +986,7 @@ impl Checker {
                 let end = bound(self, end);
                 self.frame.scopes.push(HashMap::new());
                 let id = self.declare_local(&var.name, Type::Int);
+                self.record_local(id, var, SymKind::LoopVar);
                 self.frame.readonly.push(id);
                 self.frame.loop_depth += 1;
                 let (body, _) = self.stmts(body);
@@ -857,6 +1043,7 @@ impl Checker {
                 let declared = declared?;
                 // 即使初始值有錯也登記變數，避免後續產生連帶錯誤。
                 let id = self.declare_local(&name.name, declared);
+                self.record_local(id, name, SymKind::Local);
                 let v = v?;
                 if v.ty != declared {
                     let msg = format!(
@@ -880,6 +1067,7 @@ impl Checker {
                     self.unknown_variable(&name.name, name.span);
                     return None;
                 };
+                self.ref_place(place, name.span);
                 if let Place::Local(id) = place
                     && self.frame.readonly.contains(&id)
                 {
@@ -1079,6 +1267,23 @@ impl Checker {
             Some(t) => self.resolve_type(&t.name, t.span).unwrap_or(Type::Int),
         };
         let id = self.sigs.len();
+        let shown: Vec<String> = f
+            .params
+            .iter()
+            .zip(&params)
+            .map(|(p, t)| format!("{t} {}", p.name.name))
+            .collect();
+        let detail = format!(
+            "{name}({}){}",
+            shown.join(", "),
+            if ret == Type::Void {
+                String::new()
+            } else {
+                format!(" -> {ret}")
+            }
+        );
+        let d = self.add_def(name, SymKind::Function, Some(f.name.span), detail);
+        self.fn_defs.push(d);
         self.sigs.push(FnSig {
             name: name.clone(),
             params,
@@ -1090,6 +1295,12 @@ impl Checker {
     /// 第二階段：全域變數（初始值在編譯期求值）。
     fn declare_global(&mut self, g: &GlobalDecl) {
         let declared = self.resolve_type(&g.ty.name, g.ty.span);
+        let def = self.add_def(
+            &g.name.name,
+            SymKind::Global,
+            Some(g.name.span),
+            g.ty.name.clone(),
+        );
         let old = self.enter(Context::GlobalInit);
         let v = self.value(&g.value);
         self.leave(old);
@@ -1121,6 +1332,7 @@ impl Checker {
         let inits: Vec<Const> = self.globals.iter().map(|g| g.init.clone()).collect();
         match const_eval(&v, &inits) {
             Ok(init) => {
+                self.global_defs.insert(self.globals.len(), def);
                 self.global_index
                     .insert(g.name.name.clone(), self.globals.len());
                 self.globals.push(TGlobal {
@@ -1153,15 +1365,18 @@ impl Checker {
     /// 第三階段：檢查函數本體。
     fn define_function(&mut self, id: usize, f: &FunctionDecl) -> TFunction {
         let old = self.enter(Context::Function(id));
+        self.container = f.name.name.clone();
         for (p, ty) in f.params.iter().zip(self.sigs[id].params.clone()) {
             if !self.declared_in_current_scope(&p.name.name) {
-                self.declare_local(&p.name.name, ty);
+                let l = self.declare_local(&p.name.name, ty);
+                self.record_local(l, &p.name, SymKind::Param);
             } else {
                 // 重複的參數名稱已回報錯誤；仍保留位置讓參數數量一致。
                 self.frame.locals.push(Local {
                     name: p.name.name.clone(),
                     ty,
                 });
+                self.frame.defs.push(usize::MAX);
             }
         }
         let (body, flow) = self.stmts(&f.body);
@@ -1202,6 +1417,13 @@ impl Checker {
     /// `--run <目標>`
     fn run_directive(&mut self, target: &Expr) -> Option<TStmt> {
         let old = self.enter(Context::Run);
+        self.container = "--run".into();
+        if let ExprKind::Var(name) = &target.kind
+            && let Some(&id) = self.fn_index.get(name)
+        {
+            let d = self.fn_defs[id];
+            self.add_ref(target.span, d);
+        }
         let result = match &target.kind {
             ExprKind::Var(name) => match self.fn_index.get(name) {
                 Some(&id) if self.sigs[id].params.is_empty() => Some(TStmt::Expr(TExpr {
@@ -1284,8 +1506,21 @@ pub fn check(program: &Program) -> Result<TypedProgram, Vec<Diagnostic>> {
 
 /// Like [`check`], with options (e.g. line markers for debug information).
 pub fn check_with(program: &Program, opts: CheckOptions) -> Result<TypedProgram, Vec<Diagnostic>> {
+    check_indexed(program, opts).0
+}
+
+/// Like [`check_with`], also returning the symbol index (even when there are errors).
+pub fn check_indexed(
+    program: &Program,
+    opts: CheckOptions,
+) -> (Result<TypedProgram, Vec<Diagnostic>>, SymbolIndex) {
     let mut c = Checker {
         opts,
+        index: SymbolIndex::default(),
+        fn_defs: Vec::new(),
+        global_defs: HashMap::new(),
+        lib_defs: HashMap::new(),
+        container: String::new(),
         loaded: Vec::new(),
         sigs: Vec::new(),
         fn_index: HashMap::new(),
@@ -1298,6 +1533,10 @@ pub fn check_with(program: &Program, opts: CheckOptions) -> Result<TypedProgram,
     };
     for init in &program.inits {
         let lib = &init.library;
+        if stdlib::LIBRARIES.contains(&lib.name.as_str()) {
+            let d = c.lib_def(&lib.name, None);
+            c.add_ref(lib.span, d);
+        }
         if let Some(why) = stdlib::reserved_library(&lib.name) {
             c.err_help(
                 "E0229",
@@ -1359,13 +1598,15 @@ pub fn check_with(program: &Program, opts: CheckOptions) -> Result<TypedProgram,
             }
             EntryItem::Main(_) => {
                 c.context = Context::Main;
+                c.container = "--main".into();
                 let (stmts, _) = c.stmts(&program.body);
                 body.extend(stmts);
             }
         }
     }
 
-    if c.errors.is_empty() {
+    let index = std::mem::take(&mut c.index);
+    let result = if c.errors.is_empty() {
         Ok(TypedProgram {
             functions,
             globals: c.globals,
@@ -1375,7 +1616,8 @@ pub fn check_with(program: &Program, opts: CheckOptions) -> Result<TypedProgram,
         })
     } else {
         Err(c.errors)
-    }
+    };
+    (result, index)
 }
 
 #[cfg(test)]

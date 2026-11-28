@@ -30,8 +30,16 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Build
         run: cargo build --release --locked
+      - name: Allow lldb to debug test programs (macOS runners)
+        if: runner.os == 'macOS'
+        run: sudo DevToolsSecurity -enable
       - name: Test (unit + end-to-end, compiles and runs native programs on this runner)
-        run: cargo test --release --locked
+        shell: bash
+        run: |
+          # Windows: runxc's native debugger; macOS: Xcode's lldb-dap. Both must run
+          # the real debugger test (no silent skip).
+          if [ "$RUNNER_OS" != Linux ]; then export RUNX_REQUIRE_DEBUGGER=1; fi
+          cargo test --release --locked
       - name: Smoke test the built compiler
         shell: bash
         run: |
@@ -44,6 +52,32 @@ jobs:
           out=$(./hello)
           echo "$out"
           [ "$out" = "hello from runX" ]
+
+  debugger-linux:
+    name: debugger (linux-x64, ${{ matrix.backend }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        backend: [gdb, lldb-dap]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install debuggers (gdb 15 with DAP, lldb-dap 18)
+        run: sudo apt-get update && sudo apt-get install -y gdb lldb-18
+      - name: runxc dap against ${{ matrix.backend }}
+        shell: bash
+        run: |
+          set -e
+          if [ "${{ matrix.backend }}" = gdb ]; then
+            export RUNX_DAP_BACKEND=gdb
+          else
+            export RUNX_DAP_BACKEND="$(command -v lldb-dap-18 || echo /usr/lib/llvm-18/bin/lldb-dap)"
+          fi
+          echo "backend: $RUNX_DAP_BACKEND"
+          export RUNX_REQUIRE_DEBUGGER=1
+          cargo test --release --locked --test dap -- --nocapture
 
   vscode-extension:
     name: VS Code extension tests

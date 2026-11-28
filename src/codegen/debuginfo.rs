@@ -423,6 +423,23 @@ fn dwarf(
     dwarf.write(&mut sections).map_err(e)?;
 
     let macho = target.os == Os::MacOs;
+    // Mach-O, as clang writes it (checked with `otool -r` / `dwarfdump` on macOS):
+    // a DWARF address is a section-based (non-extern) relocation whose stored value
+    // is the full object-file address (section address + offset); dsymutil maps it
+    // to the executable through the debug map. ELF: a symbol relocation, addend 0.
+    let (reloc_syms, object_addr): (Vec<SymbolId>, Vec<u64>) = if macho {
+        let addrs = macho_object_addresses(obj, syms)?;
+        let secs = syms
+            .iter()
+            .map(|s| match obj.symbol(*s).section {
+                object::write::SymbolSection::Section(sid) => Ok(obj.section_symbol(sid)),
+                _ => Err("a debug symbol has no section".to_string()),
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        (secs, addrs)
+    } else {
+        (syms.to_vec(), vec![0; syms.len()])
+    };
     let segment = if macho {
         b"__DWARF".to_vec()
     } else {
@@ -465,8 +482,8 @@ fn dwarf(
                 sec,
                 object::write::Relocation {
                     offset: offset as u64,
-                    symbol: syms[sym],
-                    addend,
+                    symbol: reloc_syms[sym],
+                    addend: addend + object_addr[sym] as i64,
                     flags: RelocationFlags::Generic {
                         kind: RelocationKind::Absolute,
                         encoding: RelocationEncoding::Generic,
@@ -478,6 +495,37 @@ fn dwarf(
         }
     }
     Ok(())
+}
+
+/// Object-file address of each symbol (section address + value) in the Mach-O file
+/// as it will be written: lay the object out once before any debug section exists
+/// (debug sections come last, so nothing before them moves) and read it back.
+fn macho_object_addresses(obj: &Object<'static>, syms: &[SymbolId]) -> Result<Vec<u64>, String> {
+    use object::read::{Object as _, ObjectSection as _};
+    let bytes = obj
+        .write()
+        .map_err(|e| format!("failed to lay out the Mach-O object: {e}"))?;
+    let file = object::read::macho::MachOFile64::<object::Endianness>::parse(&*bytes)
+        .map_err(|e| format!("failed to read back the Mach-O object: {e}"))?;
+    syms.iter()
+        .map(|id| {
+            let sym = obj.symbol(*id);
+            let object::write::SymbolSection::Section(sid) = sym.section else {
+                return Err("a debug symbol has no section".to_string());
+            };
+            let sec = obj.section(sid);
+            let (seg, name) = (sec.segment().unwrap_or(""), sec.name().unwrap_or(""));
+            let addr = file
+                .sections()
+                .find(|s| {
+                    s.name_bytes().ok() == Some(name.as_bytes())
+                        && s.segment_name_bytes().ok().flatten() == Some(seg.as_bytes())
+                })
+                .map(|s| s.address())
+                .ok_or("cannot find a Mach-O section for debug information")?;
+            Ok(addr + sym.value)
+        })
+        .collect()
 }
 
 // ─────────────────────────── CodeView ───────────────────────────

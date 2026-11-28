@@ -818,6 +818,18 @@ fn binary(op: BinOp, lhs: Expr, rhs: Expr) -> Expr {
     }
 }
 
+/// Parse with error recovery: the (possibly partial) program and every error.
+pub fn parse_partial(tokens: Vec<Token>) -> (Program, Vec<Diagnostic>) {
+    let mut p = Parser {
+        tokens,
+        pos: 0,
+        errors: Vec::new(),
+        warnings: Vec::new(),
+    };
+    let program = p.program();
+    (program, p.errors)
+}
+
 /// 解析 Token 序列；有錯誤時回傳全部錯誤（警告保存在 `Program::warnings`）。
 pub fn parse(tokens: Vec<Token>) -> Result<Program, Vec<Diagnostic>> {
     let mut p = Parser {

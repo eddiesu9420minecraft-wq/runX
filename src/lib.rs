@@ -11,10 +11,12 @@ pub mod ast;
 pub mod codegen;
 pub mod dap;
 pub mod diagnostic;
+pub mod fmt;
 pub mod ir;
 pub mod lexer;
 pub mod linker;
 pub mod log;
+pub mod lsp;
 pub mod parser;
 pub mod project;
 pub mod rpc;
@@ -123,6 +125,51 @@ pub fn compile_timed_with(
             errors.extend(warnings);
             (Err(errors), t)
         }
+    }
+}
+
+/// Result of [`analyze`]: what an editor needs about one source file.
+#[derive(Debug, Clone, Default)]
+pub struct Analysis {
+    /// Errors and warnings (lexer, parser, then type checker).
+    pub diagnostics: Vec<Diagnostic>,
+    /// Definitions and resolved uses (empty when the file cannot be tokenized).
+    pub index: typeck::SymbolIndex,
+    /// The parsed program (possibly partial), if the file could be tokenized.
+    pub program: Option<ast::Program>,
+}
+
+/// Analyze a file for an editor: never stops at the first error. Type errors are
+/// reported only when the file parses (a broken parse would cause follow-up errors),
+/// but the symbol index is built from whatever parsed.
+pub fn analyze(source: &str) -> Analysis {
+    let tokens = match lexer::lex(source) {
+        Ok(t) => t,
+        Err(diagnostics) => {
+            return Analysis {
+                diagnostics,
+                ..Analysis::default()
+            };
+        }
+    };
+    let (program, parse_errors) = parser::parse_partial(tokens);
+    let (typed, index) = typeck::check_indexed(&program, typeck::CheckOptions::default());
+    let mut diagnostics = parse_errors;
+    if diagnostics.is_empty() {
+        match typed {
+            Ok(t) => diagnostics.extend(t.warnings),
+            Err(e) => {
+                diagnostics.extend(e);
+                diagnostics.extend(program.warnings.clone());
+            }
+        }
+    } else {
+        diagnostics.extend(program.warnings.clone());
+    }
+    Analysis {
+        diagnostics,
+        index,
+        program: Some(program),
     }
 }
 

@@ -885,8 +885,10 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
     // Protocol servers own stdin / stdout: no logging setup, no option parsing.
-    if let Some("dap") = args.first().map(String::as_str) {
-        std::process::exit(runx::dap::run())
+    match args.first().map(String::as_str) {
+        Some("dap") => std::process::exit(runx::dap::run()),
+        Some("lsp") => std::process::exit(runx::lsp::run()),
+        _ => {}
     }
     if let Err(e) = init_logging(&args) {
         error!("{e}");
