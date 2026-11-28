@@ -56,6 +56,9 @@ jobs:
   debugger-linux:
     name: debugger (linux-x64, ${{ matrix.backend }})
     runs-on: ubuntu-24.04
+    # gdb's DAP mode is experimental for runX: it fails to insert breakpoints into
+    # runX's static executables ("Cannot access memory"), see docs/debugging.md.
+    continue-on-error: ${{ matrix.backend == 'gdb' }}
     strategy:
       fail-fast: false
       matrix:

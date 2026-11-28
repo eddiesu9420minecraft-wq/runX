@@ -182,6 +182,11 @@ impl Backend {
             Backend::Native => {
                 "runxc native Windows debugger (Win32 debug API + dbghelp/PDB)".into()
             }
+            Backend::Proxy(p, a) if a.iter().any(|x| x.contains("dap")) => format!(
+                "{} {} (experimental: gdb may fail to set breakpoints in runX executables; lldb-dap is recommended)",
+                p.display(),
+                a.join(" ")
+            ),
             Backend::Proxy(p, a) => format!("{} {}", p.display(), a.join(" "))
                 .trim()
                 .to_string(),
