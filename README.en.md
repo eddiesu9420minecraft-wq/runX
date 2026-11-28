@@ -7,7 +7,9 @@ English · [繁體中文](README.md)
 runX is an original programming language built from scratch. Source files use the `.rux` extension.
 The compiler, **runxc**, is written in Rust and compiles **ahead of time**: [Cranelift](https://cranelift.dev/) generates native x86_64 and ARM64 machine code, which is linked into tiny native executables with no C runtime.
 
-> Current version: **v0.0.3** (control flow update; early stage, apart from `--init` and `using` the syntax may still change)
+[![CI](https://github.com/eddiesu9420minecraft-wq/runX/actions/workflows/ci.yml/badge.svg)](https://github.com/eddiesu9420minecraft-wq/runX/actions/workflows/ci.yml)
+
+> Current version: **v0.1.0-alpha** (first public alpha; same language features as v0.0.3. Apart from `--init` and `using`, the syntax may still change)
 
 ```rux
 --init using io
@@ -86,11 +88,22 @@ This output was printed by the 4,096-byte native executable (x86_64 Windows) tha
 - [Limitations and unfinished features](#limitations-and-unfinished-features)
 - [License](#license)
 
+Guides: [tutorial](docs/tutorial.en.md) · [CLI reference](docs/cli.en.md) · [UI runtime (reserved)](docs/ui-runtime.md) · [security](SECURITY.md).
+
 The language specification ([docs/language-spec.md](docs/language-spec.md)), the compiler architecture document ([docs/architecture.md](docs/architecture.md)) and the release integrity record ([docs/release-integrity.md](docs/release-integrity.md)) are written in Traditional Chinese; the benchmark report ([docs/benchmark-v0.0.3.md](docs/benchmark-v0.0.3.md)) is in English.
 
 ---
 
 ## Installing and building
+
+### Download (Windows x64)
+
+- **Create Your World**: install runX from the "Developer tools" category; it can add `runxc` to your user PATH and keeps it updated.
+- **GitHub Releases**: [download](https://github.com/eddiesu9420minecraft-wq/runX/releases) `runxc-<version>-x86_64-windows.zip` and verify it with `SHA256SUMS.txt` and the `.sig` signature (see [SECURITY.md](SECURITY.md)).
+
+To link Windows executables, runxc still needs the linker from Visual Studio Build Tools (C++ workload) and the Windows SDK; without one, `--emit obj` produces an object file only.
+
+### Building from source
 
 | Tool | Purpose |
 | --- | --- |
@@ -100,7 +113,8 @@ The language specification ([docs/language-spec.md](docs/language-spec.md)), the
 | macOS targets: `cc` on macOS | Link Mach-O executables |
 
 ```powershell
-cd D:\runX
+git clone https://github.com/eddiesu9420minecraft-wq/runX.git
+cd runX
 cargo build --release
 .\target\release\runxc.exe --version
 ```

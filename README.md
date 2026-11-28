@@ -7,7 +7,9 @@
 runX 是一門從零打造的原創程式語言，原始碼副檔名為 `.rux`。
 編譯器 **runxc** 以 Rust 撰寫，採用 **AOT（預先編譯）**：透過 [Cranelift](https://cranelift.dev/) 直接產生 x86_64 與 ARM64 的原生機器碼，連結成不依賴 C 執行期的極小原生執行檔。
 
-> 目前版本：**v0.0.3**（控制流程更新；早期版本，除了 `--init` 與 `using` 之外，語法仍可能調整）
+[![CI](https://github.com/eddiesu9420minecraft-wq/runX/actions/workflows/ci.yml/badge.svg)](https://github.com/eddiesu9420minecraft-wq/runX/actions/workflows/ci.yml)
+
+> 目前版本：**v0.1.0-alpha**（第一個公開 Alpha 版；語言功能與 v0.0.3 相同。除了 `--init` 與 `using` 之外，語法仍可能調整）
 
 ```rux
 --init using io
@@ -85,11 +87,20 @@ runX v0.0.3
 - [尚未完成的功能與限制](#尚未完成的功能與限制)
 - [授權](#授權)
 
-文件：[語言規格](docs/language-spec.md) · [編譯器架構](docs/architecture.md) · [效能報告](docs/benchmark-v0.0.3.md) · [變更紀錄](CHANGELOG.md) · [發布紀錄檢查](docs/release-integrity.md)
+文件：[語法教學](docs/tutorial.md) · [CLI 文件](docs/cli.md) · [語言規格](docs/language-spec.md) · [UI Runtime 預留介面](docs/ui-runtime.md) · [安全性](SECURITY.md) · [編譯器架構](docs/architecture.md) · [效能報告](docs/benchmark-v0.0.3.md) · [變更紀錄](CHANGELOG.md) · [發布紀錄檢查](docs/release-integrity.md)
 
 ---
 
 ## 安裝與建置
+
+### 下載（Windows x64）
+
+- **Create Your World**：在「開發工具」分類安裝 runX，可以把 `runxc` 加入使用者 PATH，並自動更新。
+- **GitHub Releases**：[下載](https://github.com/eddiesu9420minecraft-wq/runX/releases) `runxc-<版本>-x86_64-windows.zip`，以 `SHA256SUMS.txt` 與 `.sig` 簽章驗證（見 [SECURITY.md](SECURITY.md)）。
+
+用 runxc 產生 Windows 執行檔時，仍需要 Visual Studio Build Tools（C++ 工作負載）與 Windows SDK 提供的連結器；沒有連結器時可以用 `--emit obj` 只產生目的檔。
+
+### 從原始碼建置
 
 | 工具 | 用途 |
 | --- | --- |
@@ -99,7 +110,8 @@ runX v0.0.3
 | macOS 目標：macOS 上的 `cc` | 連結 Mach-O 執行檔 |
 
 ```powershell
-cd D:\runX
+git clone https://github.com/eddiesu9420minecraft-wq/runX.git
+cd runX
 cargo build --release
 .\target\release\runxc.exe --version
 ```

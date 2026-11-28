@@ -658,6 +658,10 @@ impl Checker {
                 args,
             } => {
                 let lib = library.name.as_str();
+                if let Some(why) = stdlib::reserved_library(lib) {
+                    self.err("E0229", format!("library `{lib}` is {why}"), library.span);
+                    return None;
+                }
                 if !stdlib::LIBRARIES.contains(&lib) {
                     self.err("E0201", format!("unknown library `{lib}`"), library.span);
                     return None;
@@ -1264,7 +1268,14 @@ pub fn check(program: &Program) -> Result<TypedProgram, Vec<Diagnostic>> {
     };
     for init in &program.inits {
         let lib = &init.library;
-        if !stdlib::LIBRARIES.contains(&lib.name.as_str()) {
+        if let Some(why) = stdlib::reserved_library(&lib.name) {
+            c.err_help(
+                "E0229",
+                format!("library `{}` is {why}", lib.name),
+                lib.span,
+                format!("available libraries: {}", backticked(stdlib::LIBRARIES)),
+            );
+        } else if !stdlib::LIBRARIES.contains(&lib.name.as_str()) {
             let avail = backticked(stdlib::LIBRARIES);
             c.err_help(
                 "E0201",
@@ -1376,6 +1387,12 @@ mod tests {
             ("E0202", 2, 14)
         );
         assert_eq!(first_error("--run\n  io.print(1)\n--end"), ("E0203", 2, 3));
+        // reserved for the future native UI runtime
+        assert_eq!(first_error("--init using ui\n--run\n--end"), ("E0229", 1, 14));
+        assert_eq!(
+            first_error("--init using io\n--run\nui.window(\"x\")\n--end"),
+            ("E0229", 3, 1)
+        );
         assert_eq!(
             first_error("--init using io\n--run\nio.show(1)\n--end"),
             ("E0204", 3, 4)

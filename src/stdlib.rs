@@ -6,6 +6,18 @@ use crate::types::Type;
 /// 可以用 `--init using <名稱>` 載入的函式庫。
 pub const LIBRARIES: &[&str] = &["io", "string", "shell"];
 
+/// 保留給未來的函式庫名稱（目前不能載入）。
+/// `ui`：Rust 原生 UI Runtime（跨平台原生 GUI），介面草案見 `docs/ui-runtime.md`。
+pub const RESERVED_LIBRARIES: &[(&str, &str)] = &[(
+    "ui",
+    "reserved for the native UI runtime (planned; see docs/ui-runtime.md) and not available in this version",
+)];
+
+/// 保留函式庫的說明；不是保留名稱時回傳 `None`。
+pub fn reserved_library(name: &str) -> Option<&'static str> {
+    RESERVED_LIBRARIES.iter().find(|(n, _)| *n == name).map(|(_, why)| *why)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Builtin {
     /// `io.print(x)`：輸出 x 並換行。

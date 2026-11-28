@@ -355,6 +355,7 @@ for i in 1..=10 {     // 1 到 10
 | E0226 | 全域變數的初始值不是編譯期常數 |
 | E0227 | 全域變數的常數初始值除以 0 |
 | E0228 | 全域變數重複宣告 |
+| E0229 | 保留給未來的函式庫（`ui`：Rust 原生 UI Runtime，尚未提供；見 `docs/ui-runtime.md`） |
 | E0300 | `runx.toml` 設定錯誤（`runxc check --message-format json`） |
 | W0001 | 已淘汰的 `--run` … `--end` 區塊 |
 | W0002 | 無法到達的程式碼（`return`、`break`、`continue` 之後，或每個分支都已離開的 `if` 之後） |

@@ -1,0 +1,83 @@
+name: Release
+
+# Builds runxc for every platform on a version tag and creates a DRAFT release with the archives and
+# SHA256SUMS.txt. The maintainer then downloads the draft, signs every archive with the Pikara release key
+# (minisign; the private key never leaves the maintainer's machine), uploads the .sig files and publishes.
+# See RELEASING.md.
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: build (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { target: x86_64-windows, os: windows-latest, exe: runxc.exe }
+          - { target: x86_64-linux, os: ubuntu-22.04, exe: runxc }
+          - { target: aarch64-macos, os: macos-15, exe: runxc }
+          - { target: x86_64-macos, os: macos-15-intel, exe: runxc }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Version must match the tag
+        shell: bash
+        run: |
+          v=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          [ "v$v" = "${GITHUB_REF_NAME}" ] || { echo "Cargo.toml version v$v != tag ${GITHUB_REF_NAME}"; exit 1; }
+      - name: Test
+        run: cargo test --release --locked
+      - name: Build
+        run: cargo build --release --locked
+      - name: Ad-hoc code signature (macOS)
+        if: runner.os == 'macOS'
+        run: codesign --force --sign - target/release/runxc
+      - name: Package
+        shell: bash
+        run: |
+          set -e
+          name="runxc-${GITHUB_REF_NAME#v}-${{ matrix.target }}"
+          mkdir -p "pkg/$name"
+          cp "target/release/${{ matrix.exe }}" "pkg/$name/"
+          cp LICENSE README.md README.en.md SECURITY.md CHANGELOG.md "pkg/$name/"
+          cp -r docs examples "pkg/$name/"
+          "pkg/$name/${{ matrix.exe }}" --version
+          cd pkg
+          if [ "$RUNNER_OS" = "Windows" ]; then 7z a -tzip "$name.zip" "$name" > /dev/null; else zip -qr "$name.zip" "$name"; fi
+          ls -l "$name.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          path: pkg/*.zip
+
+  draft:
+    needs: build
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: SHA256SUMS
+        run: |
+          cd dist
+          sha256sum -b *.zip > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Create draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          notes="docs/release-notes/${GITHUB_REF_NAME}.md"
+          [ -f "$notes" ] || notes=/dev/null
+          gh release create "$GITHUB_REF_NAME" dist/* --draft --prerelease --title "runX ${GITHUB_REF_NAME}" --notes-file "$notes"

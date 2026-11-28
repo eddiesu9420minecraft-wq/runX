@@ -1,5 +1,22 @@
 # 變更紀錄
 
+## v0.1.0-alpha — 2026-11-28
+
+第一個公開 Alpha 版（開源）。語言功能與 v0.0.3 相同。
+
+### 新增
+- 開源：MIT 授權，公開倉庫 `eddiesu9420minecraft-wq/runX`。
+- 文件：語法教學（`docs/tutorial.md`、`docs/tutorial.en.md`）、CLI 文件（`docs/cli.md`、`docs/cli.en.md`）、安全性說明（`SECURITY.md`）、發布流程（`RELEASING.md`）。
+- 測試 `tests/docs_examples.rs`：教學中每段 runX 程式都必須能編譯，其中 3 段會實際建置、執行並比對輸出。
+- **預留 Rust 原生 UI Runtime 介面**：`ui` 成為保留的函式庫名稱，`--init using ui` 或 `ui.…` 回報新診斷 `E0229`（設計草案見 `docs/ui-runtime.md`）。**目前沒有任何 GUI 功能。**
+- GitHub Actions：Windows x64、Linux x64、macOS ARM64、macOS x64 自動編譯與測試；VS Code 擴充套件測試；相依套件安全稽核；推送版本標籤時自動建置發布草稿。
+- 發布檔附 `SHA256SUMS.txt` 與 minisign 數位簽章（Pikara 發布金鑰）。
+- 可透過 Create Your World 安裝與更新。
+
+### 變更
+- 版本號 0.1.0-alpha。
+- Git 歷史的作者資訊改為 `pikara`（GitHub noreply 位址），既有標籤 v0.0.1～v0.0.3 重新建立在改寫後的提交上（內容不變），對照見 `docs/release-integrity.md`。
+
 ## v0.0.3 — 2026-11-25
 
 控制流程更新。
