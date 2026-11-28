@@ -1046,6 +1046,21 @@ fn cmd_check(o: Opts) -> CmdResult {
 }
 
 fn main() -> ExitCode {
+    // The compiler (like rustc) runs on a thread with a large stack: deeply nested
+    // programs are rejected by the parser (E0112), but the checker, IR and the
+    // editor servers recurse over what is accepted. Only address space is reserved.
+    let worker = std::thread::Builder::new()
+        .name("runxc".into())
+        .stack_size(256 << 20)
+        .spawn(real_main)
+        .expect("cannot start the compiler thread");
+    match worker.join() {
+        Ok(code) => code,
+        Err(_) => ExitCode::from(101),
+    }
+}
+
+fn real_main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "-h" || a == "--help") {
         print!("{}", help());

@@ -38,7 +38,15 @@ struct Parser {
     pos: usize,
     errors: Vec<Diagnostic>,
     warnings: Vec<Diagnostic>,
+    /// Current nesting of expressions and blocks (see [`MAX_NESTING`]).
+    depth: usize,
 }
+
+/// Deepest nesting of parentheses, unary operators and `{ }` blocks a program may
+/// use, and the most operators in one chain (`a + b + …`). Beyond these the
+/// compiler reports E0112 instead of exhausting its stack.
+const MAX_NESTING: usize = 256;
+const MAX_CHAIN: usize = 10_000;
 
 type PResult<T> = Result<T, Diagnostic>;
 
@@ -379,6 +387,23 @@ impl Parser {
 
     /// 解析陳述句直到 `--end` 或 `}`（會吃掉結尾符號）。
     fn block(&mut self, closer: Closer, start: Span, legacy: bool) -> Vec<Stmt> {
+        self.depth += 1;
+        let body = if self.depth > MAX_NESTING {
+            let e = self.too_deep();
+            self.errors.push(e);
+            // Skip to the end of the input: nothing inside can be trusted.
+            while *self.peek() != TokenKind::Eof {
+                self.bump();
+            }
+            Vec::new()
+        } else {
+            self.block_inner(closer, start, legacy)
+        };
+        self.depth -= 1;
+        body
+    }
+
+    fn block_inner(&mut self, closer: Closer, start: Span, legacy: bool) -> Vec<Stmt> {
         let mut body = Vec::new();
         loop {
             self.skip_newlines();
@@ -863,9 +888,43 @@ impl Parser {
         Ok(stmt)
     }
 
+    fn too_deep(&self) -> Diagnostic {
+        Diagnostic::new(
+            "E0112",
+            format!("nesting is too deep (more than {MAX_NESTING} levels)"),
+            self.span(),
+        )
+        .with_help("split the expression or block into functions or variables")
+    }
+
+    fn chain_too_long(&self) -> Diagnostic {
+        Diagnostic::new(
+            "E0112",
+            format!("expression is too long (more than {MAX_CHAIN} operators in a row)"),
+            self.span(),
+        )
+        .with_help("split it into several statements")
+    }
+
     fn expr(&mut self) -> PResult<Expr> {
+        self.depth += 1;
+        let r = if self.depth > MAX_NESTING {
+            Err(self.too_deep())
+        } else {
+            self.or_expr()
+        };
+        self.depth -= 1;
+        r
+    }
+
+    fn or_expr(&mut self) -> PResult<Expr> {
+        let mut n = 0;
         let mut lhs = self.and()?;
         while *self.peek() == TokenKind::OrOr {
+            n += 1;
+            if n > MAX_CHAIN {
+                return Err(self.chain_too_long());
+            }
             self.bump();
             let rhs = self.and()?;
             lhs = binary(BinOp::Or, lhs, rhs);
@@ -874,8 +933,13 @@ impl Parser {
     }
 
     fn and(&mut self) -> PResult<Expr> {
+        let mut n = 0;
         let mut lhs = self.comparison()?;
         while *self.peek() == TokenKind::AndAnd {
+            n += 1;
+            if n > MAX_CHAIN {
+                return Err(self.chain_too_long());
+            }
             self.bump();
             let rhs = self.comparison()?;
             lhs = binary(BinOp::And, lhs, rhs);
@@ -914,6 +978,7 @@ impl Parser {
     }
 
     fn sum(&mut self) -> PResult<Expr> {
+        let mut n = 0;
         let mut lhs = self.term()?;
         loop {
             let op = match self.peek() {
@@ -921,6 +986,10 @@ impl Parser {
                 TokenKind::Minus => BinOp::Sub,
                 _ => return Ok(lhs),
             };
+            n += 1;
+            if n > MAX_CHAIN {
+                return Err(self.chain_too_long());
+            }
             self.bump();
             let rhs = self.term()?;
             lhs = binary(op, lhs, rhs);
@@ -928,6 +997,7 @@ impl Parser {
     }
 
     fn term(&mut self) -> PResult<Expr> {
+        let mut n = 0;
         let mut lhs = self.unary()?;
         loop {
             let op = match self.peek() {
@@ -936,6 +1006,10 @@ impl Parser {
                 TokenKind::Percent => BinOp::Rem,
                 _ => return Ok(lhs),
             };
+            n += 1;
+            if n > MAX_CHAIN {
+                return Err(self.chain_too_long());
+            }
             self.bump();
             let rhs = self.unary()?;
             lhs = binary(op, lhs, rhs);
@@ -949,7 +1023,14 @@ impl Parser {
             _ => return self.primary(),
         };
         let start = self.bump().span;
-        let inner = Box::new(self.unary()?);
+        self.depth += 1;
+        let inner = if self.depth > MAX_NESTING {
+            Err(self.too_deep())
+        } else {
+            self.unary()
+        };
+        self.depth -= 1;
+        let inner = Box::new(inner?);
         let span = start.to(inner.span);
         let kind = if neg {
             ExprKind::Neg(inner)
@@ -1130,6 +1211,7 @@ pub fn parse_partial(tokens: Vec<Token>) -> (Program, Vec<Diagnostic>) {
         pos: 0,
         errors: Vec::new(),
         warnings: Vec::new(),
+        depth: 0,
     };
     let program = p.program();
     (program, p.errors)
@@ -1142,6 +1224,7 @@ pub fn parse(tokens: Vec<Token>) -> Result<Program, Vec<Diagnostic>> {
         pos: 0,
         errors: Vec::new(),
         warnings: Vec::new(),
+        depth: 0,
     };
     let program = p.program();
     if p.errors.is_empty() {
