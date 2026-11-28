@@ -13,6 +13,11 @@ runxc 是 runX 的 AOT 原生編譯器。這份文件與 `runxc --help` 的內�
 | `runxc run` | 建置並執行（不論 `auto_run`），結束碼為程式的結束碼 |
 | `runxc clean` | 只刪除有 runxc SHA-256 紀錄且內容相符的建置產物 |
 | `runxc check [檔案.rux] [--message-format json]` | 只檢查錯誤，不產生程式碼 |
+| `runxc fmt [檔案.rux…] [--check] [--stdin]` | 格式化原始碼（只改空白與縮排；預設為整個專案）（開發中） |
+| `runxc test [篩選] [--profile debug\|release]` | 建置並執行 `tests/**/*.rux`；預期輸出寫在 `.out`、預期結束碼寫在 `.code`（開發中） |
+| `runxc doctor` | 檢查連結器、除錯器與專案設定（開發中） |
+| `runxc lsp [--stdio]` | Language Server（給編輯器，見 `docs/editor-integration.md`）（開發中） |
+| `runxc dap` | Debug Adapter（給編輯器，見 `docs/debugging.md`）（開發中） |
 
 ## 選項
 
@@ -24,6 +29,9 @@ runxc 是 runX 的 AOT 原生編譯器。這份文件與 `runxc --help` 的內�
 | `--linker <程式>` | 指定連結器（`link.exe`、`lld-link`、`ld.lld`、`rust-lld`、`cc` …） |
 | `-O <0\|1\|2>` | 最佳化等級：Cranelift `none` / `speed` / `speed_and_size`（單檔模式預設 1） |
 | `--no-run` | `build`：只編譯，即使 `auto_run = true` |
+| `--profile debug\|release`、`--release` | `build` / `run` / `test`：debug 為 opt-level 0＋PDB / DWARF，輸出到 `build/debug/`；release 為 `runx.toml` 的設定（預設）（開發中） |
+| `-g` | 單檔模式：產生除錯資訊（開發中） |
+| `--message-format json` | `check` / `build` / `test` / `fmt` / `doctor`：在 stdout 輸出 JSON（開發中） |
 | `--verbose` | 顯示每個編譯階段 |
 | `--quiet` | 隱藏編譯器日誌（錯誤與程式輸出保留） |
 | `--debug` | 顯示詳細的除錯資訊 |

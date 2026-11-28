@@ -1,0 +1,13 @@
+// A project of three files: modules, constants and globals across files.
+--init using io
+--init using "lib/geometry.rux"
+--init using "lib/stats.rux"
+
+--main
+    int acc = 0
+    for i in 1..=5000000 {
+        acc += geometry.area(i % 100, geometry.SIDE) + stats.mix(i)
+    }
+    io.print(acc)
+    io.print(stats.calls)
+--end

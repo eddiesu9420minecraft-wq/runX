@@ -1,0 +1,8 @@
+--init using "geometry.rux"
+
+int calls = 0
+
+mix(int x) -> int {
+    calls += 1
+    return (x * 31 + geometry.area(x % 10, 3)) % 1000
+}

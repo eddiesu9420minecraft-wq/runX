@@ -1,0 +1,13 @@
+// Recursive Fibonacci: function calls and integer arithmetic.
+--init using io
+
+fib(int n) -> int {
+    if n < 2 {
+        return n
+    }
+    return fib(n - 1) + fib(n - 2)
+}
+
+--main
+    io.print(fib(35))
+--end

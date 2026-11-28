@@ -1,0 +1,24 @@
+// String processing: number to text, byte scanning, slicing and concatenation.
+--init using io
+--init using string
+
+--main
+    int sevens = 0
+    int total = 0
+    string tail = ""
+    for i in 0..3000000 {
+        string s = string.from_int(i)
+        total += string.len(s)
+        for k in 0..string.len(s) {
+            if string.byte(s, k) == 55 {
+                sevens += 1
+            }
+        }
+        if i % 500000 == 0 {
+            tail = string.concat(tail, string.slice(s, 0, 1))
+        }
+    }
+    io.print(total)
+    io.print(sevens)
+    io.print(tail)
+--end
