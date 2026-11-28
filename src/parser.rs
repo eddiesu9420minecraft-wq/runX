@@ -133,7 +133,7 @@ impl Parser {
                     ) {
                         return;
                     }
-                    if self.looks_like_global() {
+                    if self.looks_like_global() || *self.peek() == TokenKind::Const {
                         return;
                     }
                     // 函數宣告：IDENT 後面接 `(`、`->` 或 `{`
@@ -245,7 +245,9 @@ impl Parser {
                         }
                     }
                 }
-                TokenKind::Ident(_) if self.looks_like_global() => {
+                TokenKind::Const | TokenKind::Ident(_)
+                    if *self.peek() == TokenKind::Const || self.looks_like_global() =>
+                {
                     seen_item = true;
                     match self.global() {
                         Ok(g) => program.globals.push(g),
@@ -403,10 +405,32 @@ impl Parser {
     fn init(&mut self) -> PResult<InitDirective> {
         let start = self.bump().span; // --init
         self.expect(TokenKind::Using, "`using`")?;
-        let library = self.ident("a library name")?;
+        if let TokenKind::Str(path) = self.peek().clone() {
+            // `--init using "util.rux"`: a module, named after the file.
+            let pspan = self.bump().span;
+            let stem = std::path::Path::new(&path)
+                .file_stem()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_default();
+            let span = start.to(pspan);
+            self.end_of_line()?;
+            return Ok(InitDirective {
+                library: Ident {
+                    name: stem,
+                    span: pspan,
+                },
+                path: Some(path),
+                span,
+            });
+        }
+        let library = self.ident("a library name or a module file (\"util.rux\")")?;
         let span = start.to(library.span);
         self.end_of_line()?;
-        Ok(InitDirective { library, span })
+        Ok(InitDirective {
+            library,
+            path: None,
+            span,
+        })
     }
 
     /// `--run <函數>`、`--run <函數>(<參數>)`、`--run shell(<指令>)`
@@ -427,14 +451,23 @@ impl Parser {
         Ok(RunDirective { target, span })
     }
 
-    /// `<type> <name> = <expr>` at the top level.
+    /// `<type> <name> = <expr>` (or `const <type> <name> = <expr>`) at the top level.
     fn global(&mut self) -> PResult<GlobalDecl> {
+        let constant = *self.peek() == TokenKind::Const;
+        if constant {
+            self.bump();
+        }
         let ty = self.ident("a type")?;
         let name = self.ident("a variable name")?;
         self.expect(TokenKind::Assign, "`=`")?;
         let value = self.expr()?;
         self.end_of_line()?;
-        Ok(GlobalDecl { ty, name, value })
+        Ok(GlobalDecl {
+            ty,
+            name,
+            value,
+            constant,
+        })
     }
 
     fn function(&mut self) -> PResult<FunctionDecl> {
@@ -598,12 +631,30 @@ impl Parser {
                 };
                 Stmt::Return { value, span }
             }
+            (TokenKind::Const, _) => {
+                self.bump();
+                let ty = self.ident("a type")?;
+                let name = self.ident("a constant name")?;
+                self.expect(TokenKind::Assign, "`=`")?;
+                let value = self.expr()?;
+                Stmt::VarDecl {
+                    ty,
+                    name,
+                    value,
+                    constant: true,
+                }
+            }
             (TokenKind::Ident(_), TokenKind::Ident(_)) => {
                 let ty = self.ident("a type")?;
                 let name = self.ident("a variable name")?;
                 self.expect(TokenKind::Assign, "`=`")?;
                 let value = self.expr()?;
-                Stmt::VarDecl { ty, name, value }
+                Stmt::VarDecl {
+                    ty,
+                    name,
+                    value,
+                    constant: false,
+                }
             }
             (TokenKind::Ident(_), TokenKind::Assign) => {
                 let name = self.ident("a variable name")?;
@@ -768,6 +819,16 @@ impl Parser {
                         self.bump();
                         let library = Ident { name, span };
                         let function = self.ident("a function name")?;
+                        if *self.peek() != TokenKind::LParen {
+                            let end = function.span;
+                            return Ok(Expr {
+                                kind: ExprKind::Member {
+                                    base: library,
+                                    member: function,
+                                },
+                                span: span.to(end),
+                            });
+                        }
                         let (args, close) = self.args()?;
                         Ok(Expr {
                             kind: ExprKind::Call {

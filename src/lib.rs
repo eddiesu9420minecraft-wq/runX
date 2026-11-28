@@ -17,6 +17,7 @@ pub mod lexer;
 pub mod linker;
 pub mod log;
 pub mod lsp;
+pub mod modules;
 pub mod parser;
 pub mod project;
 pub mod rpc;
@@ -87,26 +88,43 @@ pub fn compile_timed_with(
     source: &str,
     opts: CompileOptions,
 ) -> (Result<Compiled, Vec<Diagnostic>>, PhaseTimes) {
+    // Modules of an in-memory source resolve relative to the current directory.
+    let entry = std::env::current_dir().unwrap_or_default().join("main.rux");
+    let (r, t, _) = compile_source_timed(&entry, source, opts, &modules::read_disk);
+    (r, t)
+}
+
+/// Compile the file at `path` (whose text is `source`) and the modules it imports.
+pub fn compile_source_timed(
+    path: &std::path::Path,
+    source: &str,
+    opts: CompileOptions,
+    read: &dyn Fn(&std::path::Path) -> std::io::Result<String>,
+) -> (
+    Result<Compiled, Vec<Diagnostic>>,
+    PhaseTimes,
+    modules::Sources,
+) {
     use std::time::Instant;
     let mut t = PhaseTimes::default();
+    let (units, sources, lex_errors, parse_errors, lt) = modules::load_units(path, source, read);
+    t.lex = Some(lt.lex);
+    t.tokens = lt.tokens;
+    if !lex_errors.is_empty() {
+        let mut all = lex_errors;
+        all.extend(parse_errors);
+        return (Err(all), t, sources);
+    }
+    t.parse = Some(lt.parse);
+    if !parse_errors.is_empty() {
+        return (Err(parse_errors), t, sources);
+    }
+    let warnings: Vec<Diagnostic> = units
+        .iter()
+        .flat_map(|u| u.program.warnings.clone())
+        .collect();
     let start = Instant::now();
-    let tokens = lexer::lex(source);
-    t.lex = Some(start.elapsed());
-    let tokens = match tokens {
-        Ok(tokens) => tokens,
-        Err(e) => return (Err(e), t),
-    };
-    t.tokens = tokens.len();
-    let start = Instant::now();
-    let program = parser::parse(tokens);
-    t.parse = Some(start.elapsed());
-    let program = match program {
-        Ok(p) => p,
-        Err(e) => return (Err(e), t),
-    };
-    let warnings = program.warnings.clone();
-    let start = Instant::now();
-    let typed = typeck::check_with(&program, typeck::CheckOptions { lines: opts.debug });
+    let (typed, _) = typeck::check_units(&units, typeck::CheckOptions { lines: opts.debug });
     t.check = Some(start.elapsed());
     match typed {
         Ok(typed) => {
@@ -119,11 +137,12 @@ pub fn compile_timed_with(
                     warnings: typed.warnings,
                 }),
                 t,
+                sources,
             )
         }
         Err(mut errors) => {
             errors.extend(warnings);
-            (Err(errors), t)
+            (Err(errors), t, sources)
         }
     }
 }
@@ -131,45 +150,63 @@ pub fn compile_timed_with(
 /// Result of [`analyze`]: what an editor needs about one source file.
 #[derive(Debug, Clone, Default)]
 pub struct Analysis {
-    /// Errors and warnings (lexer, parser, then type checker).
+    /// Errors and warnings (lexer, parser, then type checker), in every file.
     pub diagnostics: Vec<Diagnostic>,
     /// Definitions and resolved uses (empty when the file cannot be tokenized).
     pub index: typeck::SymbolIndex,
-    /// The parsed program (possibly partial), if the file could be tokenized.
+    /// The parsed program of the file itself (possibly partial).
     pub program: Option<ast::Program>,
+    /// The file (index 0) and the modules it imports.
+    pub sources: modules::Sources,
 }
 
 /// Analyze a file for an editor: never stops at the first error. Type errors are
-/// reported only when the file parses (a broken parse would cause follow-up errors),
-/// but the symbol index is built from whatever parsed.
+/// reported only when every file parses (a broken parse would cause follow-up
+/// errors), but the symbol index is built from whatever parsed.
 pub fn analyze(source: &str) -> Analysis {
-    let tokens = match lexer::lex(source) {
-        Ok(t) => t,
-        Err(diagnostics) => {
-            return Analysis {
-                diagnostics,
-                ..Analysis::default()
-            };
-        }
-    };
-    let (program, parse_errors) = parser::parse_partial(tokens);
-    let (typed, index) = typeck::check_indexed(&program, typeck::CheckOptions::default());
-    let mut diagnostics = parse_errors;
+    let entry = std::env::current_dir().unwrap_or_default().join("main.rux");
+    analyze_path(&entry, source, &modules::read_disk)
+}
+
+/// Like [`analyze`] for the file at `path`; imported modules are read with `read`.
+pub fn analyze_path(
+    path: &std::path::Path,
+    source: &str,
+    read: &dyn Fn(&std::path::Path) -> std::io::Result<String>,
+) -> Analysis {
+    let (units, sources, lex_errors, parse_errors, _) = modules::load_units(path, source, read);
+    let file0_lex_failed = lex_errors.iter().any(|d| d.span.file == 0);
+    let (typed, index) = typeck::check_units(&units, typeck::CheckOptions::default());
+    let warnings: Vec<Diagnostic> = units
+        .iter()
+        .flat_map(|u| u.program.warnings.clone())
+        .collect();
+    let mut diagnostics = lex_errors;
+    diagnostics.extend(parse_errors);
     if diagnostics.is_empty() {
         match typed {
             Ok(t) => diagnostics.extend(t.warnings),
             Err(e) => {
                 diagnostics.extend(e);
-                diagnostics.extend(program.warnings.clone());
+                diagnostics.extend(warnings);
             }
         }
     } else {
-        diagnostics.extend(program.warnings.clone());
+        diagnostics.extend(warnings);
     }
     Analysis {
         diagnostics,
-        index,
-        program: Some(program),
+        index: if file0_lex_failed {
+            Default::default()
+        } else {
+            index
+        },
+        program: if file0_lex_failed {
+            None
+        } else {
+            units.into_iter().next().map(|u| u.program)
+        },
+        sources,
     }
 }
 

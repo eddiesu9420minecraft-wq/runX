@@ -464,8 +464,8 @@ impl FnState<'_> {
                 let vals = self.regs[src].clone();
                 self.store_local(b, *local, &vals);
             }
-            Inst::Line { line, .. } => {
-                self.loc = srcloc(0, *line);
+            Inst::Line { line, file, .. } => {
+                self.loc = srcloc(*file as u32, *line);
                 b.set_srcloc(self.loc);
             }
             Inst::LoadGlobal { dst, global } => {

@@ -111,7 +111,19 @@ pub enum TStmt {
     Line {
         line: u32,
         col: u32,
+        file: u16,
     },
+}
+
+/// One source file of a program: the file being compiled (unit 0) or a module
+/// loaded with `--init using "<file>.rux"`.
+#[derive(Clone, Debug)]
+pub struct Unit {
+    /// Module name (the file stem); "" for unit 0.
+    pub name: String,
+    pub program: Program,
+    /// `--init using "x.rux"` aliases of this unit → unit index.
+    pub imports: HashMap<String, usize>,
 }
 
 /// What kind of thing a name refers to (for editors: hover, go to definition, …).
@@ -119,6 +131,8 @@ pub enum TStmt {
 pub enum SymKind {
     Function,
     Global,
+    /// A `const` (global or local).
+    Constant,
     Param,
     Local,
     /// A `for` loop variable (read-only).
@@ -150,8 +164,9 @@ pub struct SymbolIndex {
 }
 
 impl SymbolIndex {
+    /// Positions are in the file being analyzed (file 0).
     fn contains(span: Span, line: u32, col: u32) -> bool {
-        span.line == line && col >= span.col && col < span.col + span.len
+        span.file == 0 && span.line == line && col >= span.col && col < span.col + span.len
     }
 
     /// The definition referred to (or defined) at a 1-based line / character column.
@@ -356,6 +371,8 @@ struct Frame {
     defs: Vec<usize>,
     /// `for` loop variables (read-only).
     readonly: Vec<usize>,
+    /// Local `const`s (read-only).
+    consts: Vec<usize>,
     loop_depth: usize,
     saw_return: bool,
 }
@@ -380,6 +397,15 @@ struct Checker {
     lib_defs: HashMap<String, usize>,
     /// Name of what is being checked (function name, `--main`, `--run`).
     container: String,
+    /// Global `const`s: value (a literal expression) and symbol definition.
+    consts: HashMap<String, (TExpr, usize)>,
+    /// The unit (file) being checked.
+    unit: usize,
+    /// Per unit: module name and imports.
+    unit_names: Vec<String>,
+    unit_imports: Vec<HashMap<String, usize>>,
+    /// Per unit: loaded standard libraries.
+    unit_loaded: Vec<Vec<String>>,
 }
 
 /// 不能拿來當函數名稱的保留字。
@@ -402,6 +428,36 @@ impl Checker {
     ) {
         self.errors
             .push(Diagnostic::new(code, msg, span).with_help(help));
+    }
+
+    /// Name of an item of `unit` in the shared function / global tables.
+    fn key_in(unit: usize, name: &str) -> String {
+        if unit == 0 {
+            name.to_string()
+        } else {
+            format!("{unit}\u{1}{name}")
+        }
+    }
+
+    fn key(&self, name: &str) -> String {
+        Self::key_in(self.unit, name)
+    }
+
+    /// How an item of the current unit is shown (`util.add` for modules).
+    fn shown_name(&self, name: &str) -> String {
+        match self.unit_names.get(self.unit) {
+            Some(m) if !m.is_empty() => format!("{m}.{name}"),
+            _ => name.to_string(),
+        }
+    }
+
+    /// The unit imported as `alias` by the current unit (a local variable of the
+    /// same name hides it).
+    fn module_alias(&self, alias: &str) -> Option<usize> {
+        if self.frame.scopes.iter().any(|s| s.contains_key(alias)) {
+            return None;
+        }
+        self.unit_imports.get(self.unit)?.get(alias).copied()
     }
 
     fn is_loaded(&self, lib: &str) -> bool {
@@ -451,6 +507,11 @@ impl Checker {
     fn add_def(&mut self, name: &str, kind: SymKind, span: Option<Span>, detail: String) -> usize {
         let container = match kind {
             SymKind::Function | SymKind::Global | SymKind::Library | SymKind::Builtin => {
+                String::new()
+            }
+            SymKind::Constant
+                if self.context == Context::GlobalInit || self.frame.scopes.is_empty() =>
+            {
                 String::new()
             }
             _ => self.container.clone(),
@@ -549,7 +610,9 @@ impl Checker {
                 return Some(Place::Local(id));
             }
         }
-        self.global_index.get(name).map(|&id| Place::Global(id))
+        self.global_index
+            .get(&self.key(name))
+            .map(|&id| Place::Global(id))
     }
 
     fn place_type(&self, place: Place) -> Type {
@@ -571,7 +634,7 @@ impl Checker {
 
     fn unknown_variable(&mut self, name: &str, span: Span) {
         let msg = format!("cannot find variable `{name}` in this scope");
-        if self.fn_index.contains_key(name) {
+        if self.fn_index.contains_key(&self.key(name)) {
             self.err_help(
                 "E0207",
                 msg,
@@ -662,8 +725,34 @@ impl Checker {
     }
 
     /// `name(args)`：自訂函數，或不需前綴的函式庫函式（`shell`）。
+    /// Call user function `id` (signature checks).
+    fn user_call(
+        &mut self,
+        id: usize,
+        function: &Ident,
+        args: &[Expr],
+        span: Span,
+    ) -> Option<TExpr> {
+        let params: Vec<Param> = self.sigs[id]
+            .params
+            .iter()
+            .map(|t| Param::Exact(*t))
+            .collect();
+        let ret = self.sigs[id].ret;
+        let what = format!("function `{}`", self.sigs[id].name);
+        let targs = self.check_args(&what, &params, args, span)?;
+        let _ = function;
+        Some(TExpr {
+            kind: TExprKind::FnCall {
+                func: id,
+                args: targs,
+            },
+            ty: ret,
+        })
+    }
+
     fn fn_call(&mut self, function: &Ident, args: &[Expr], span: Span) -> Option<TExpr> {
-        if let Some(&id) = self.fn_index.get(&function.name) {
+        if let Some(&id) = self.fn_index.get(&self.key(&function.name)) {
             let d = self.fn_defs[id];
             self.add_ref(function.span, d);
             let params: Vec<Param> = self.sigs[id]
@@ -795,6 +884,11 @@ impl Checker {
                     self.ref_place(place, e.span);
                     Some(self.place_expr(place))
                 }
+                None if self.consts.contains_key(&self.key(name)) => {
+                    let (value, def) = self.consts[&self.key(name)].clone();
+                    self.add_ref(e.span, def);
+                    Some(value)
+                }
                 None => {
                     self.unknown_variable(name, e.span);
                     None
@@ -845,6 +939,58 @@ impl Checker {
                 })
             }
             ExprKind::FnCall { function, args } => self.fn_call(function, args, e.span),
+            ExprKind::Member { base, member } => {
+                let Some(m) = self.module_alias(&base.name) else {
+                    self.err_help(
+                        "E0215",
+                        format!("`{}` is not a module, so `{}.{}` does not exist", base.name, base.name, member.name),
+                        e.span,
+                        "import a module with `--init using \"<name>.rux\"`; library functions are called with parentheses, e.g. `io.print(x)`",
+                    );
+                    return None;
+                };
+                let key = Self::key_in(m, &member.name);
+                if let Some((value, def)) = self.consts.get(&key).cloned() {
+                    self.add_ref(member.span, def);
+                    return Some(value);
+                }
+                if let Some(&id) = self.global_index.get(&key) {
+                    if let Some(d) = self.global_defs.get(&id).copied() {
+                        self.add_ref(member.span, d);
+                    }
+                    return Some(self.place_expr(Place::Global(id)));
+                }
+                self.err(
+                    "E0215",
+                    format!(
+                        "module `{}` has no constant or global variable named `{}`",
+                        base.name, member.name
+                    ),
+                    member.span,
+                );
+                None
+            }
+            ExprKind::Call {
+                library,
+                function,
+                args,
+            } if self.module_alias(&library.name).is_some() => {
+                let m = self.module_alias(&library.name).unwrap();
+                let Some(&id) = self.fn_index.get(&Self::key_in(m, &function.name)) else {
+                    self.err(
+                        "E0221",
+                        format!(
+                            "module `{}` has no function named `{}`",
+                            library.name, function.name
+                        ),
+                        function.span,
+                    );
+                    return None;
+                };
+                let d = self.fn_defs[id];
+                self.add_ref(function.span, d);
+                self.user_call(id, function, args, e.span)
+            }
             ExprKind::Call {
                 library,
                 function,
@@ -1029,7 +1175,12 @@ impl Checker {
 
     fn simple_stmt(&mut self, s: &Stmt) -> Option<TStmt> {
         match s {
-            Stmt::VarDecl { ty, name, value } => {
+            Stmt::VarDecl {
+                ty,
+                name,
+                value,
+                constant,
+            } => {
                 let declared = self.resolve_type(&ty.name, ty.span);
                 let v = self.value(value);
                 if self.declared_in_current_scope(&name.name) {
@@ -1043,7 +1194,12 @@ impl Checker {
                 let declared = declared?;
                 // 即使初始值有錯也登記變數，避免後續產生連帶錯誤。
                 let id = self.declare_local(&name.name, declared);
-                self.record_local(id, name, SymKind::Local);
+                if *constant {
+                    self.frame.consts.push(id);
+                    self.record_local(id, name, SymKind::Constant);
+                } else {
+                    self.record_local(id, name, SymKind::Local);
+                }
                 let v = v?;
                 if v.ty != declared {
                     let msg = format!(
@@ -1064,10 +1220,31 @@ impl Checker {
             Stmt::Assign { name, op, value } => {
                 let v = self.value(value);
                 let Some(place) = self.lookup(&name.name) else {
-                    self.unknown_variable(&name.name, name.span);
+                    if let Some((_, def)) = self.consts.get(&self.key(&name.name)).cloned() {
+                        self.add_ref(name.span, def);
+                        self.err_help(
+                            "E0230",
+                            format!("cannot assign to constant `{}`", name.name),
+                            name.span,
+                            "constants are read-only; declare a variable instead (`int x = …`)",
+                        );
+                    } else {
+                        self.unknown_variable(&name.name, name.span);
+                    }
                     return None;
                 };
                 self.ref_place(place, name.span);
+                if let Place::Local(id) = place
+                    && self.frame.consts.contains(&id)
+                {
+                    self.err_help(
+                        "E0230",
+                        format!("cannot assign to constant `{}`", name.name),
+                        name.span,
+                        "constants are read-only; declare a variable instead (`int x = …`)",
+                    );
+                    return None;
+                }
                 if let Place::Local(id) = place
                     && self.frame.readonly.contains(&id)
                 {
@@ -1216,6 +1393,7 @@ impl Checker {
                 out.push(TStmt::Line {
                     line: sp.line,
                     col: sp.col,
+                    file: sp.file,
                 });
             }
             out.extend(t);
@@ -1239,7 +1417,7 @@ impl Checker {
                 format!("`{name}` is a reserved word or standard library name and cannot be used as a function name"),
                 f.name.span,
             );
-        } else if self.fn_index.contains_key(name) {
+        } else if self.fn_index.contains_key(&self.key(name)) {
             self.err(
                 "E0213",
                 format!("function `{name}` is defined multiple times"),
@@ -1284,12 +1462,14 @@ impl Checker {
         );
         let d = self.add_def(name, SymKind::Function, Some(f.name.span), detail);
         self.fn_defs.push(d);
+        let shown = self.shown_name(name);
         self.sigs.push(FnSig {
-            name: name.clone(),
+            name: shown,
             params,
             ret,
         });
-        self.fn_index.entry(name.clone()).or_insert(id);
+        let key = self.key(name);
+        self.fn_index.entry(key).or_insert(id);
     }
 
     /// 第二階段：全域變數（初始值在編譯期求值）。
@@ -1297,18 +1477,25 @@ impl Checker {
         let declared = self.resolve_type(&g.ty.name, g.ty.span);
         let def = self.add_def(
             &g.name.name,
-            SymKind::Global,
+            if g.constant {
+                SymKind::Constant
+            } else {
+                SymKind::Global
+            },
             Some(g.name.span),
             g.ty.name.clone(),
         );
         let old = self.enter(Context::GlobalInit);
         let v = self.value(&g.value);
         self.leave(old);
-        if self.global_index.contains_key(&g.name.name) {
+        if self.global_index.contains_key(&self.key(&g.name.name))
+            || self.consts.contains_key(&self.key(&g.name.name))
+        {
             self.err(
                 "E0228",
                 format!(
-                    "global variable `{}` is defined multiple times",
+                    "global {} `{}` is defined multiple times",
+                    if g.constant { "constant" } else { "variable" },
                     g.name.name
                 ),
                 g.name.span,
@@ -1331,12 +1518,36 @@ impl Checker {
         }
         let inits: Vec<Const> = self.globals.iter().map(|g| g.init.clone()).collect();
         match const_eval(&v, &inits) {
+            Ok(init) if g.constant => {
+                // A constant has no storage: every use becomes its value.
+                let kind = match &init {
+                    Const::Int(x) => TExprKind::Int(*x),
+                    Const::Bool(x) => TExprKind::Bool(*x),
+                    Const::Str(x) => TExprKind::Str(x.clone()),
+                };
+                let shown = match &init {
+                    Const::Str(x) => crate::dap::eval::quote(x),
+                    Const::Int(x) => x.to_string(),
+                    Const::Bool(x) => x.to_string(),
+                };
+                self.index.defs[def].detail = format!("const {declared} {} = {shown}", g.name.name);
+                self.consts.insert(
+                    self.key(&g.name.name),
+                    (
+                        TExpr {
+                            kind,
+                            ty: declared,
+                        },
+                        def,
+                    ),
+                );
+            }
             Ok(init) => {
                 self.global_defs.insert(self.globals.len(), def);
                 self.global_index
-                    .insert(g.name.name.clone(), self.globals.len());
+                    .insert(self.key(&g.name.name), self.globals.len());
                 self.globals.push(TGlobal {
-                    name: g.name.name.clone(),
+                    name: self.shown_name(&g.name.name),
                     ty: declared,
                     init,
                 });
@@ -1344,7 +1555,8 @@ impl Checker {
             Err(ConstError::NotConstant) => self.err_help(
                 "E0226",
                 format!(
-                    "the initial value of global variable `{}` must be a compile-time constant",
+                    "the initial value of global {} `{}` must be a compile-time constant",
+                    if g.constant { "constant" } else { "variable" },
                     g.name.name
                 ),
                 g.value.span,
@@ -1354,7 +1566,8 @@ impl Checker {
             Err(ConstError::DivisionByZero) => self.err(
                 "E0227",
                 format!(
-                    "the initial value of global variable `{}` divides by zero",
+                    "the initial value of global {} `{}` divides by zero",
+                    if g.constant { "constant" } else { "variable" },
                     g.name.name
                 ),
                 g.value.span,
@@ -1365,7 +1578,7 @@ impl Checker {
     /// 第三階段：檢查函數本體。
     fn define_function(&mut self, id: usize, f: &FunctionDecl) -> TFunction {
         let old = self.enter(Context::Function(id));
-        self.container = f.name.name.clone();
+        self.container = self.sigs[id].name.clone();
         for (p, ty) in f.params.iter().zip(self.sigs[id].params.clone()) {
             if !self.declared_in_current_scope(&p.name.name) {
                 let l = self.declare_local(&p.name.name, ty);
@@ -1405,7 +1618,7 @@ impl Checker {
         }
         let locals = self.leave(old);
         TFunction {
-            name: f.name.name.clone(),
+            name: self.sigs[id].name.clone(),
             params: self.sigs[id].params.clone(),
             ret,
             locals,
@@ -1514,6 +1727,22 @@ pub fn check_indexed(
     program: &Program,
     opts: CheckOptions,
 ) -> (Result<TypedProgram, Vec<Diagnostic>>, SymbolIndex) {
+    let unit = Unit {
+        name: String::new(),
+        program: program.clone(),
+        imports: HashMap::new(),
+    };
+    check_units(std::slice::from_ref(&unit), opts)
+}
+
+/// Check a program made of several files: `units[0]` is the file being compiled,
+/// the others are modules it (or another module) imports. Each module has its own
+/// namespace; `<module>.<function>(…)` and `<module>.<name>` reach into it.
+pub fn check_units(
+    units: &[Unit],
+    opts: CheckOptions,
+) -> (Result<TypedProgram, Vec<Diagnostic>>, SymbolIndex) {
+    let program = &units[0].program;
     let mut c = Checker {
         opts,
         index: SymbolIndex::default(),
@@ -1521,6 +1750,11 @@ pub fn check_indexed(
         global_defs: HashMap::new(),
         lib_defs: HashMap::new(),
         container: String::new(),
+        consts: HashMap::new(),
+        unit: 0,
+        unit_names: units.iter().map(|u| u.name.clone()).collect(),
+        unit_imports: units.iter().map(|u| u.imports.clone()).collect(),
+        unit_loaded: vec![Vec::new(); units.len()],
         loaded: Vec::new(),
         sigs: Vec::new(),
         fn_index: HashMap::new(),
@@ -1529,54 +1763,82 @@ pub fn check_indexed(
         context: Context::Main,
         frame: Frame::default(),
         errors: Vec::new(),
-        warnings: program.warnings.clone(),
+        warnings: units
+            .iter()
+            .flat_map(|u| u.program.warnings.clone())
+            .collect(),
     };
-    for init in &program.inits {
-        let lib = &init.library;
-        if stdlib::LIBRARIES.contains(&lib.name.as_str()) {
-            let d = c.lib_def(&lib.name, None);
-            c.add_ref(lib.span, d);
+    for (ui, u) in units.iter().enumerate() {
+        c.loaded = Vec::new();
+        for init in &u.program.inits {
+            let lib = &init.library;
+            if init.path.is_some() {
+                continue; // modules are resolved by the loader
+            }
+            if stdlib::LIBRARIES.contains(&lib.name.as_str()) {
+                let d = c.lib_def(&lib.name, None);
+                c.add_ref(lib.span, d);
+            }
+            if let Some(why) = stdlib::reserved_library(&lib.name) {
+                c.err_help(
+                    "E0229",
+                    format!("library `{}` is {why}", lib.name),
+                    lib.span,
+                    format!("available libraries: {}", backticked(stdlib::LIBRARIES)),
+                );
+            } else if !stdlib::LIBRARIES.contains(&lib.name.as_str()) {
+                let avail = backticked(stdlib::LIBRARIES);
+                c.err_help(
+                    "E0201",
+                    format!("unknown library `{}`", lib.name),
+                    lib.span,
+                    format!("available libraries: {avail}; a module file is written `--init using \"{}.rux\"`", lib.name),
+                );
+            } else if c.is_loaded(&lib.name) {
+                c.err(
+                    "E0202",
+                    format!("library `{}` is loaded more than once", lib.name),
+                    lib.span,
+                );
+            } else {
+                c.loaded.push(lib.name.clone());
+            }
         }
-        if let Some(why) = stdlib::reserved_library(&lib.name) {
-            c.err_help(
-                "E0229",
-                format!("library `{}` is {why}", lib.name),
-                lib.span,
-                format!("available libraries: {}", backticked(stdlib::LIBRARIES)),
-            );
-        } else if !stdlib::LIBRARIES.contains(&lib.name.as_str()) {
-            let avail = backticked(stdlib::LIBRARIES);
-            c.err_help(
-                "E0201",
-                format!("unknown library `{}`", lib.name),
-                lib.span,
-                format!("available libraries: {avail}"),
-            );
-        } else if c.is_loaded(&lib.name) {
-            c.err(
-                "E0202",
-                format!("library `{}` is loaded more than once", lib.name),
-                lib.span,
-            );
-        } else {
-            c.loaded.push(lib.name.clone());
-        }
+        c.unit_loaded[ui] = std::mem::take(&mut c.loaded);
     }
 
-    for f in &program.functions {
-        c.declare_function(f);
+    // Functions of every unit (forward references and calls between modules).
+    let mut decls: Vec<(usize, &FunctionDecl)> = Vec::new();
+    for (ui, u) in units.iter().enumerate() {
+        c.unit = ui;
+        c.loaded = c.unit_loaded[ui].clone();
+        for f in &u.program.functions {
+            c.declare_function(f);
+            decls.push((ui, f));
+        }
     }
-    for g in &program.globals {
-        c.declare_global(g);
+    // Globals: imported modules first (the last loaded first), so a global's
+    // initial value can use `<module>.<constant>`.
+    for ui in (0..units.len()).rev() {
+        c.unit = ui;
+        c.loaded = c.unit_loaded[ui].clone();
+        for g in &units[ui].program.globals {
+            c.declare_global(g);
+        }
     }
-    let functions: Vec<TFunction> = program
-        .functions
+    let functions: Vec<TFunction> = decls
         .iter()
         .enumerate()
-        .map(|(id, f)| c.define_function(id, f))
+        .map(|(id, (ui, f))| {
+            c.unit = *ui;
+            c.loaded = c.unit_loaded[*ui].clone();
+            c.define_function(id, f)
+        })
         .collect();
 
     // The entry point (`--main` locals) has its own frame.
+    c.unit = 0;
+    c.loaded = c.unit_loaded[0].clone();
     c.context = Context::Main;
     c.frame = Frame {
         scopes: vec![HashMap::new()],
@@ -1592,6 +1854,7 @@ pub fn check_indexed(
                     body.push(TStmt::Line {
                         line: r.span.line,
                         col: r.span.col,
+                        file: r.span.file,
                     });
                 }
                 body.extend(t);

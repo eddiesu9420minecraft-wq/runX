@@ -26,8 +26,59 @@ use crate::stdlib;
 use crate::typeck::{SymDef, SymKind};
 
 struct Doc {
+    uri: String,
     text: String,
     analysis: Analysis,
+}
+
+/// `file:///D:/a%20b/x.rux` → `D:\a b\x.rux` (or `/home/x.rux`).
+pub fn uri_to_path(uri: &str) -> Option<std::path::PathBuf> {
+    let rest = uri.strip_prefix("file://")?;
+    let mut bytes = Vec::new();
+    let b = rest.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%'
+            && i + 2 < b.len()
+            && let Ok(v) = u8::from_str_radix(std::str::from_utf8(&b[i + 1..i + 3]).ok()?, 16)
+        {
+            bytes.push(v);
+            i += 3;
+            continue;
+        }
+        bytes.push(b[i]);
+        i += 1;
+    }
+    let s = String::from_utf8(bytes).ok()?;
+    // Windows: `/D:/x` → `D:/x`
+    let s = match s.as_bytes() {
+        [b'/', d, b':', ..] if d.is_ascii_alphabetic() => s[1..].to_string(),
+        _ => s,
+    };
+    Some(std::path::PathBuf::from(if cfg!(windows) {
+        s.replace('/', "\\")
+    } else {
+        s
+    }))
+}
+
+/// The `file://` URI of a path (UTF-8 and reserved characters percent-encoded).
+pub fn path_to_uri(p: &std::path::Path) -> String {
+    let s = p.to_string_lossy().replace('\\', "/");
+    let s = if s.starts_with('/') {
+        s
+    } else {
+        format!("/{s}")
+    };
+    let mut out = String::from("file://");
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || b"-._~/:".contains(&b) {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
 }
 
 const KEYWORDS: &[(&str, &str)] = &[
@@ -39,6 +90,7 @@ const KEYWORDS: &[(&str, &str)] = &[
     ("return", "return / return <value>"),
     ("break", "leave the innermost loop"),
     ("continue", "next iteration of the innermost loop"),
+    ("const", "const <type> <name> = <constant expression>"),
     ("true", "bool literal"),
     ("false", "bool literal"),
 ];
@@ -95,6 +147,7 @@ fn kind_label(k: SymKind) -> &'static str {
     match k {
         SymKind::Function => "function",
         SymKind::Global => "global variable",
+        SymKind::Constant => "constant",
         SymKind::Param => "parameter",
         SymKind::Local => "local variable",
         SymKind::LoopVar => "loop variable (read-only)",
@@ -106,6 +159,8 @@ fn kind_label(k: SymKind) -> &'static str {
 fn hover_text(d: &SymDef) -> String {
     let code = match d.kind {
         SymKind::Function | SymKind::Builtin | SymKind::Library => d.detail.clone(),
+        SymKind::Constant if d.detail.starts_with("const") => d.detail.clone(),
+        SymKind::Constant => format!("const {} {}", d.detail, d.name),
         _ => format!("{} {}", d.detail, d.name),
     };
     let mut s = format!("```runx\n{code}\n```\n{}", kind_label(d.kind));
@@ -123,7 +178,7 @@ fn is_ident(s: &str) -> bool {
 
 const RESERVED_NAMES: &[&str] = &[
     "int", "bool", "string", "void", "return", "using", "if", "else", "while", "for", "in",
-    "break", "continue", "true", "false", "io", "shell",
+    "break", "continue", "true", "false", "io", "shell", "const",
 ];
 
 struct Server {
@@ -152,17 +207,74 @@ impl Server {
     }
 
     fn update(&mut self, uri: &str, text: String) {
-        let analysis = crate::analyze(&text);
-        let diags: Vec<Value> = analysis
-            .diagnostics
-            .iter()
-            .map(|d| diagnostic_json(&text, d))
+        let path = uri_to_path(uri).unwrap_or_else(|| {
+            std::env::current_dir()
+                .unwrap_or_default()
+                .join("untitled.rux")
+        });
+        // Imported modules: an open (possibly unsaved) document wins over the disk.
+        let open: HashMap<std::path::PathBuf, String> = self
+            .docs
+            .values()
+            .filter_map(|d| Some((crate::absolute_path(&uri_to_path(&d.uri)?), d.text.clone())))
             .collect();
-        self.docs.insert(uri.to_string(), Doc { text, analysis });
-        self.notify(
-            "textDocument/publishDiagnostics",
-            json!({ "uri": uri, "diagnostics": diags }),
+        let read = |p: &std::path::Path| match open.get(p) {
+            Some(t) => Ok(t.clone()),
+            None => std::fs::read_to_string(p),
+        };
+        let analysis = crate::analyze_path(&path, &text, &read);
+        // Diagnostics of each file go to that file's URI.
+        let mut by_file: std::collections::BTreeMap<u16, Vec<Value>> = Default::default();
+        by_file.insert(0, Vec::new());
+        for d in &analysis.diagnostics {
+            let t = if d.span.file == 0 {
+                text.as_str()
+            } else {
+                analysis.sources.text(d.span.file)
+            };
+            by_file
+                .entry(d.span.file)
+                .or_default()
+                .push(diagnostic_json(t, d));
+        }
+        let mut notes = Vec::new();
+        for (f, diags) in by_file {
+            let u = if f == 0 {
+                uri.to_string()
+            } else {
+                match analysis.sources.path(f) {
+                    Some(p) => path_to_uri(p),
+                    None => continue,
+                }
+            };
+            notes.push(json!({ "uri": u, "diagnostics": diags }));
+        }
+        self.docs.insert(
+            uri.to_string(),
+            Doc {
+                uri: uri.to_string(),
+                text,
+                analysis,
+            },
         );
+        for n in notes {
+            self.notify("textDocument/publishDiagnostics", n);
+        }
+    }
+
+    /// A span as an LSP Location (in whichever file it belongs to).
+    fn location(doc: &Doc, s: Span) -> Value {
+        if s.file == 0 {
+            json!({ "uri": doc.uri, "range": lsp_range(&doc.text, s) })
+        } else {
+            let uri = doc
+                .analysis
+                .sources
+                .path(s.file)
+                .map(path_to_uri)
+                .unwrap_or_default();
+            json!({ "uri": uri, "range": lsp_range(doc.analysis.sources.text(s.file), s) })
+        }
     }
 
     /// Definition under the cursor: (document, def index).
@@ -215,6 +327,20 @@ impl Server {
                 let detail = crate::typeck::builtin_detail(&lib, f).unwrap_or("");
                 items.push(item(f, 3, detail));
             }
+            // `util.`: the functions, constants and globals of an imported module.
+            if let Some(file) = Self::module_file(doc, &lib) {
+                for d in &doc.analysis.index.defs {
+                    if d.span.is_some_and(|s| s.file == file) && d.container.is_empty() {
+                        let kind = match d.kind {
+                            SymKind::Function => 3,
+                            SymKind::Constant => 21,
+                            SymKind::Global => 6,
+                            _ => continue,
+                        };
+                        items.push(item(&d.name, kind, &d.detail));
+                    }
+                }
+            }
             return json!({ "isIncomplete": false, "items": items });
         }
         let t = before.trim_start();
@@ -264,12 +390,26 @@ impl Server {
             }
         }
         let container = self.container_at(doc, line);
+        if let Some(p) = &doc.analysis.program {
+            for init in p.inits.iter().filter(|i| i.path.is_some()) {
+                items.push(item(
+                    &init.library.name,
+                    9,
+                    &format!("module {}", init.path.as_deref().unwrap_or("")),
+                ));
+            }
+        }
         for d in &doc.analysis.index.defs {
-            let Some(span) = d.span else { continue };
+            let Some(span) = d.span.filter(|s| s.file == 0) else {
+                continue;
+            };
             match d.kind {
                 SymKind::Function => items.push(item(&d.name, 3, &d.detail)),
                 SymKind::Global => items.push(item(&d.name, 6, &format!("{} (global)", d.detail))),
-                SymKind::Param | SymKind::Local | SymKind::LoopVar
+                SymKind::Constant if d.container.is_empty() => {
+                    items.push(item(&d.name, 21, &d.detail))
+                }
+                SymKind::Param | SymKind::Local | SymKind::LoopVar | SymKind::Constant
                     if d.container == container && span.line <= line =>
                 {
                     items.push(item(&d.name, 6, &d.detail))
@@ -281,6 +421,24 @@ impl Server {
         let mut seen = std::collections::HashSet::new();
         items.retain(|i| seen.insert(i["label"].as_str().unwrap_or("").to_string()));
         json!({ "isIncomplete": false, "items": items })
+    }
+
+    /// Source file index of module `alias` imported by the document.
+    fn module_file(doc: &Doc, alias: &str) -> Option<u16> {
+        let p = doc.analysis.program.as_ref()?;
+        let init = p
+            .inits
+            .iter()
+            .find(|i| i.path.is_some() && i.library.name == alias)?;
+        let base = doc.analysis.sources.path(0)?.parent()?.to_path_buf();
+        let target = crate::absolute_path(&base.join(init.path.as_deref()?));
+        let idx = doc
+            .analysis
+            .sources
+            .files
+            .iter()
+            .position(|(p, _)| *p == target)?;
+        Some(idx as u16)
     }
 
     /// Name of the function or block that contains `line`.
@@ -317,7 +475,9 @@ impl Server {
         };
         let mut out = Vec::new();
         for d in &doc.analysis.index.defs {
-            let Some(s) = d.span else { continue };
+            let Some(s) = d.span.filter(|s| s.file == 0) else {
+                continue;
+            };
             let kind = match d.kind {
                 SymKind::Function => 12,
                 SymKind::Global => 13,
@@ -426,9 +586,7 @@ impl Server {
             },
             "textDocument/definition" => match self.def_at(&params) {
                 Some((doc, d)) => match doc.analysis.index.defs[d].span {
-                    Some(s) => {
-                        json!({ "uri": params["textDocument"]["uri"], "range": lsp_range(&doc.text, s) })
-                    }
+                    Some(s) => Self::location(doc, s),
                     None => Value::Null,
                 },
                 None => Value::Null,
@@ -438,11 +596,10 @@ impl Server {
                     let decl = params["context"]["includeDeclaration"]
                         .as_bool()
                         .unwrap_or(true);
-                    let uri = &params["textDocument"]["uri"];
                     json!(
                         Self::occurrences(doc, d, decl)
                             .into_iter()
-                            .map(|s| json!({ "uri": uri, "range": lsp_range(&doc.text, s) }))
+                            .map(|s| Self::location(doc, s))
                             .collect::<Vec<_>>()
                     )
                 }
@@ -453,6 +610,7 @@ impl Server {
                     let def_span = doc.analysis.index.defs[d].span;
                     json!(Self::occurrences(doc, d, true)
                         .into_iter()
+                        .filter(|s| s.file == 0)
                         .map(|s| json!({ "range": lsp_range(&doc.text, s), "kind": if Some(s) == def_span { 3 } else { 2 } }))
                         .collect::<Vec<_>>())
                 }
@@ -476,15 +634,19 @@ impl Server {
                 }
                 match self.def_at(&params) {
                     Some((doc, d)) if doc.analysis.index.defs[d].span.is_some() => {
-                        let edits: Vec<Value> = Self::occurrences(doc, d, true)
-                            .into_iter()
-                            .map(|s| json!({ "range": lsp_range(&doc.text, s), "newText": new }))
-                            .collect();
-                        let uri = params["textDocument"]["uri"]
-                            .as_str()
-                            .unwrap_or("")
-                            .to_string();
-                        json!({ "changes": { uri: edits } })
+                        // Edits grouped by file (a module's name is renamed in the
+                        // module and in every file that uses it).
+                        let mut changes = serde_json::Map::new();
+                        for s in Self::occurrences(doc, d, true) {
+                            let loc = Self::location(doc, s);
+                            let u = loc["uri"].as_str().unwrap_or("").to_string();
+                            let entry = changes.entry(u).or_insert_with(|| json!([]));
+                            entry
+                                .as_array_mut()
+                                .unwrap()
+                                .push(json!({ "range": loc["range"], "newText": new }));
+                        }
+                        json!({ "changes": changes })
                     }
                     _ => {
                         self.error(

@@ -35,10 +35,9 @@ use crate::target::{Arch, Os, Target};
 /// The source file a debug build describes.
 #[derive(Clone, Debug)]
 pub struct DebugSource {
-    /// Absolute path of the `.rux` file (what a debugger matches breakpoints against).
-    pub path: PathBuf,
-    /// The file's bytes (for the CodeView SHA-256 checksum).
-    pub text: Vec<u8>,
+    /// Absolute path and bytes of every source file, indexed by `Span::file`
+    /// (debuggers match breakpoints against the path; CodeView stores a SHA-256).
+    pub files: Vec<(PathBuf, Vec<u8>)>,
     /// The directory the compiler ran in.
     pub comp_dir: PathBuf,
 }
@@ -103,7 +102,13 @@ impl FuncDebug {
         info: CompiledInfo,
     ) -> FuncDebug {
         // One row for the prologue at offset 0, then the body rows.
-        let mut rows: Vec<(u32, u32, u32)> = vec![(0, 0, line)];
+        let first_file = info
+            .rows
+            .iter()
+            .map(|(_, b)| loc_file(*b))
+            .find(|f| *f != PROLOGUE_FILE)
+            .unwrap_or(0);
+        let mut rows: Vec<(u32, u32, u32)> = vec![(0, first_file, line)];
         for (off, bits) in &info.rows {
             if loc_file(*bits) == PROLOGUE_FILE {
                 continue;
@@ -223,35 +228,46 @@ fn dwarf(
         address_size: 8,
     };
     let mut dwarf = DwarfUnit::new(encoding);
-    let dir = src
-        .path
-        .parent()
-        .map(|p| p.to_string_lossy().to_string())
-        .unwrap_or_default();
-    let name = src
-        .path
-        .file_name()
-        .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or_else(|| "main.rux".into());
+    let split = |p: &std::path::Path| {
+        (
+            p.parent()
+                .map(|d| d.to_string_lossy().to_string())
+                .unwrap_or_default(),
+            p.file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| "main.rux".into()),
+        )
+    };
+    let entry = src.files.first().map(|f| f.0.clone()).unwrap_or_default();
+    let (dir, name) = split(&entry);
     let mut lp = LineProgram::new(
         encoding,
         LineEncoding::default(),
-        LineString::String(dir.clone().into_bytes()),
+        LineString::String(dir.into_bytes()),
         None,
-        LineString::String(name.clone().into_bytes()),
+        LineString::String(name.into_bytes()),
         None,
     );
-    let dir_id = lp.default_directory();
-    let file_id = lp.add_file(LineString::String(name.into_bytes()), dir_id, None);
+    // One file entry per source file (index = Span::file).
+    let file_ids: Vec<gimli::write::FileId> = src
+        .files
+        .iter()
+        .map(|(p, _)| {
+            let (d, n) = split(p);
+            let dir_id = lp.add_directory(LineString::String(d.into_bytes()));
+            lp.add_file(LineString::String(n.into_bytes()), dir_id, None)
+        })
+        .collect();
+    let file_of = |f: u32| file_ids.get(f as usize).copied().unwrap_or(file_ids[0]);
     for (i, f) in funcs.iter().enumerate() {
         lp.begin_sequence(Some(Address::Symbol {
             symbol: i,
             addend: 0,
         }));
-        for (n, (off, _file, line)) in f.rows.iter().enumerate() {
+        for (n, (off, file, line)) in f.rows.iter().enumerate() {
             let row = lp.row();
             row.address_offset = *off as u64;
-            row.file = file_id;
+            row.file = file_of(*file);
             row.line = *line as u64;
             row.is_statement = true;
             row.prologue_end = n == 1;
@@ -289,7 +305,7 @@ fn dwarf(
         );
         cu.set(
             dw::DW_AT_name,
-            AttributeValue::String(src.path.to_string_lossy().as_bytes().to_vec()),
+            AttributeValue::String(entry.to_string_lossy().as_bytes().to_vec()),
         );
         cu.set(
             dw::DW_AT_comp_dir,
@@ -384,7 +400,7 @@ fn dwarf(
             d.set(dw::DW_AT_frame_base, AttributeValue::Exprloc(fb));
             d.set(
                 dw::DW_AT_decl_file,
-                AttributeValue::FileIndex(Some(file_id)),
+                AttributeValue::FileIndex(Some(file_of(f.rows[0].1))),
             );
             d.set(dw::DW_AT_decl_line, AttributeValue::Udata(f.line as u64));
             d.set(dw::DW_AT_external, AttributeValue::Flag(true));
@@ -410,7 +426,7 @@ fn dwarf(
             d.set(dw::DW_AT_location, AttributeValue::Exprloc(loc));
             d.set(
                 dw::DW_AT_decl_file,
-                AttributeValue::FileIndex(Some(file_id)),
+                AttributeValue::FileIndex(Some(file_of(f.rows[0].1))),
             );
             d.set(dw::DW_AT_decl_line, AttributeValue::Udata(f.line as u64));
         }
@@ -664,7 +680,8 @@ fn codeview(
     let mut syms_sub = Vec::new();
     let mut p = Vec::new();
     u32le(&mut p, 0);
-    cstr(&mut p, &src.path.with_extension("obj").to_string_lossy());
+    let entry = src.files.first().map(|f| f.0.clone()).unwrap_or_default();
+    cstr(&mut p, &entry.with_extension("obj").to_string_lossy());
     sym_record(&mut syms_sub, S_OBJNAME, &p);
     let mut p = Vec::new();
     u32le(&mut p, 0x00); // language C, no flags
@@ -755,27 +772,40 @@ fn codeview(
         u16le(&mut l, 0); // segment (SECTION)
         u16le(&mut l, 0); // flags: no columns
         u32le(&mut l, f.size);
-        u32le(&mut l, 0); // file id: offset in the checksum subsection
-        u32le(&mut l, f.rows.len() as u32);
-        u32le(&mut l, 12 + 8 * f.rows.len() as u32);
-        for (off, _file, line) in &f.rows {
-            u32le(&mut l, *off);
-            u32le(&mut l, (line & 0x00ff_ffff) | 0x8000_0000);
+        // One block per run of rows in the same file; the file id is the offset of
+        // the file's entry in the checksum subsection (each entry is 40 bytes).
+        let mut k = 0;
+        while k < f.rows.len() {
+            let file = f.rows[k].1;
+            let n = f.rows[k..].iter().take_while(|r| r.1 == file).count();
+            u32le(
+                &mut l,
+                40 * file.min(src.files.len().saturating_sub(1) as u32),
+            );
+            u32le(&mut l, n as u32);
+            u32le(&mut l, 12 + 8 * n as u32);
+            for (off, _file, line) in &f.rows[k..k + n] {
+                u32le(&mut l, *off);
+                u32le(&mut l, (line & 0x00ff_ffff) | 0x8000_0000);
+            }
+            k += n;
         }
         subsection(&mut data, DEBUG_S_LINES, &l);
     }
 
     let mut ck = Vec::new();
-    u32le(&mut ck, 1); // file name: offset 1 in the string table
-    ck.push(32);
-    ck.push(3); // SHA-256
-    ck.extend_from_slice(&sha2::Sha256::digest(&src.text));
-    while ck.len() % 4 != 0 {
-        ck.push(0);
+    let mut strtab = vec![0u8];
+    for (path, text) in &src.files {
+        u32le(&mut ck, strtab.len() as u32); // file name: offset in the string table
+        ck.push(32);
+        ck.push(3); // SHA-256
+        ck.extend_from_slice(&sha2::Sha256::digest(text));
+        while ck.len() % 4 != 0 {
+            ck.push(0); // 4 + 2 + 32 + 2 = 40 bytes per entry
+        }
+        cstr(&mut strtab, &path.to_string_lossy());
     }
     subsection(&mut data, DEBUG_S_FILECHKSMS, &ck);
-    let mut strtab = vec![0u8];
-    cstr(&mut strtab, &src.path.to_string_lossy());
     subsection(&mut data, DEBUG_S_STRINGTABLE, &strtab);
 
     let s_sec: SectionId = obj.add_section(Vec::new(), b".debug$S".to_vec(), SectionKind::Debug);

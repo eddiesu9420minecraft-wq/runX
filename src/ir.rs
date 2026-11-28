@@ -183,6 +183,7 @@ pub enum Inst {
     Line {
         line: u32,
         col: u32,
+        file: u16,
     },
 }
 
@@ -679,9 +680,10 @@ impl FnLowerer<'_> {
             }
             TStmt::Break => self.emit(Inst::Break),
             TStmt::Continue => self.emit(Inst::Continue),
-            TStmt::Line { line, col } => self.emit(Inst::Line {
+            TStmt::Line { line, col, file } => self.emit(Inst::Line {
                 line: *line,
                 col: *col,
+                file: *file,
             }),
         }
     }
@@ -969,7 +971,7 @@ fn fmt_body(
             }
             Inst::Break => writeln!(f, "break")?,
             Inst::Continue => writeln!(f, "continue")?,
-            Inst::Line { line, col } => writeln!(f, "; line {line}:{col}")?,
+            Inst::Line { line, col, file } => writeln!(f, "; line {line}:{col} (file {file})")?,
         }
     }
     Ok(())

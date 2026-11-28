@@ -96,6 +96,10 @@ pub fn eval_expr(e: &Expr, lookup: &dyn Fn(&str) -> Option<Val>) -> Result<Val, 
         ExprKind::Int(v) => Val::Int(*v),
         ExprKind::Bool(v) => Val::Bool(*v),
         ExprKind::Str(s) => Val::Str(s.clone()),
+        ExprKind::Member { base, member } => {
+            let name = format!("{}.{}", base.name, member.name);
+            lookup(&name).ok_or_else(|| format!("cannot find `{name}` in this program"))?
+        }
         ExprKind::Var(name) => {
             lookup(name).ok_or_else(|| format!("cannot find variable `{name}` in this frame"))?
         }

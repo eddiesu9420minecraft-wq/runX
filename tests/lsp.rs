@@ -329,3 +329,70 @@ fn completion_symbols_and_formatting() {
     );
     c.finish();
 }
+
+#[test]
+fn modules_definition_completion_and_module_diagnostics() {
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("lsp-modules");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let dir = runx::absolute_path(&dir);
+    std::fs::write(
+        dir.join("util.rux"),
+        "const int SCALE = 10\n\nadd(int a, int b) -> int {\n    return a + b\n}\n",
+    )
+    .unwrap();
+    let main_path = dir.join("main.rux");
+    let uri = runx::lsp::path_to_uri(&main_path);
+    let util_uri = runx::lsp::path_to_uri(&dir.join("util.rux"));
+    let src = "--init using io\n--init using \"util.rux\"\n--main\n    io.print(util.add(1, util.SCALE))\n--end\n";
+    let mut c = Client::start();
+    initialize(&mut c);
+    assert!(c.open(&uri, src).is_empty());
+    // `add` in `util.add(` → util.rux line 2 (0-based).
+    let d = c.at("textDocument/definition", &uri, 3, 19);
+    assert_eq!(d["uri"], util_uri, "{d}");
+    assert_eq!(d["range"]["start"]["line"], 2, "{d}");
+    // Hover shows the module-qualified signature.
+    let h = c.at("textDocument/hover", &uri, 3, 19);
+    assert!(
+        h["contents"]["value"]
+            .as_str()
+            .unwrap()
+            .contains("add(int a, int b) -> int"),
+        "{h}"
+    );
+    // Completion after `util.`.
+    let src2 = "--init using io\n--init using \"util.rux\"\n--main\n    io.print(util.)\n--end\n";
+    c.notify(
+        "textDocument/didChange",
+        json!({ "textDocument": { "uri": uri, "version": 2 }, "contentChanges": [{ "text": src2 }] }),
+    );
+    c.diagnostics(&uri);
+    let r = c.at("textDocument/completion", &uri, 3, 18);
+    let labels: Vec<&str> = r["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["label"].as_str().unwrap())
+        .collect();
+    assert!(
+        labels.contains(&"add") && labels.contains(&"SCALE"),
+        "{labels:?}"
+    );
+    // An error inside the module is published for the module's URI.
+    std::fs::write(
+        dir.join("util.rux"),
+        "add(int a, int b) -> int {\n    return a + true\n}\n",
+    )
+    .unwrap();
+    let src3 = "--init using \"util.rux\"\n--main\n    int x = util.add(1, 2)\n--end\n";
+    c.notify(
+        "textDocument/didChange",
+        json!({ "textDocument": { "uri": uri, "version": 3 }, "contentChanges": [{ "text": src3 }] }),
+    );
+    assert!(c.diagnostics(&uri).is_empty());
+    let m = c.diagnostics(&util_uri);
+    assert_eq!(m[0]["code"], "E0211", "{m:?}");
+    assert_eq!(m[0]["range"]["start"]["line"], 1);
+    c.finish();
+}

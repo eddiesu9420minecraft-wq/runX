@@ -11,7 +11,10 @@ pub struct Ident {
 /// `--init using <library>`
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InitDirective {
+    /// Library name (`io`), or the module name (file stem) for `--init using "util.rux"`.
     pub library: Ident,
+    /// `--init using "<path>"`: a runX module file, relative to this file.
+    pub path: Option<String>,
     pub span: Span,
 }
 
@@ -63,6 +66,8 @@ pub struct GlobalDecl {
     pub ty: Ident,
     pub name: Ident,
     pub value: Expr,
+    /// `const <type> <name> = <expr>`: a compile-time constant (no storage, read-only).
+    pub constant: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -78,6 +83,8 @@ pub enum Stmt {
         ty: Ident,
         name: Ident,
         value: Expr,
+        /// `const <type> <name> = <expr>`: cannot be reassigned.
+        constant: bool,
     },
     /// `<name> = <expr>`, or a compound assignment `<name> <op>= <expr>`
     Assign {
@@ -220,6 +227,11 @@ pub enum ExprKind {
         library: Ident,
         function: Ident,
         args: Vec<Expr>,
+    },
+    /// `<module>.<name>`: a constant or global variable of an imported module.
+    Member {
+        base: Ident,
+        member: Ident,
     },
     /// 自訂函數或全域函式（如 `shell`）：`<function>(<args>)`
     FnCall {

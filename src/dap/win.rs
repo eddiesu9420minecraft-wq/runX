@@ -124,6 +124,8 @@ struct Step {
     sub: Sub,
     rbp: u64,
     row: u64,
+    /// Source line where the step started.
+    line: u32,
     ret: Option<u64>,
     count: u32,
 }
@@ -850,6 +852,7 @@ impl Session {
             sub: Sub::Stepping,
             rbp: c.Rbp,
             row: eng.row_at(rip).map(|r| r.addr).unwrap_or(0),
+            line: eng.row_at(rip).map(|r| r.line).unwrap_or(0),
             ret: None,
             count: 0,
         };
@@ -862,7 +865,8 @@ impl Session {
             Mode::Next => {
                 if let Some(f) = eng.func_at(rip).cloned() {
                     for r in eng.rows_of(&f) {
-                        if r.addr != step.row && r.addr != f.start {
+                        // Other lines only (a step ends on a different line).
+                        if r.line != step.line && r.addr != f.start {
                             eng.temps.insert(r.addr);
                         }
                     }
@@ -1113,8 +1117,11 @@ impl Session {
             }
             let r = row.unwrap();
             // A new row of the same frame, or back in the caller after `ret`.
-            let new_row = r.addr == rip && r.addr != st.row;
-            let returned = c.Rsp > st.rbp;
+            // A row of another line in the same frame, or back in the caller.
+            let new_row = r.addr == rip && r.addr != st.row && r.line != st.line && c.Rbp == st.rbp;
+            // After `ret` the stack pointer is above the saved frame pointer and the
+            // return address (rbp + 16); the epilogue (`pop rbp`, `ret`) is not a stop.
+            let returned = c.Rsp > st.rbp + 8;
             if new_row || returned || st.count > 2_000_000 {
                 self.stop("step", tid, json!({}));
                 return;
@@ -1215,6 +1222,7 @@ impl Session {
                             sub: Sub::Arrive,
                             rbp: 0,
                             row: 0,
+                            line: 0,
                             ret: None,
                             count: 0,
                         });

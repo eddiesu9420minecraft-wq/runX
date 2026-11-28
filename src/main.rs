@@ -231,13 +231,31 @@ fn init_logging(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn print_diagnostics(diags: &[Diagnostic], file: &str, source: &str) {
+fn print_diagnostics(diags: &[Diagnostic], file: &str, sources: &runx::modules::Sources) {
     for d in diags {
         log::raw(&format!(
             "{}\n",
-            d.render_styled(file, source, log::color_enabled())
+            sources.render(d, file, log::color_enabled())
         ));
     }
+}
+
+/// Compile `src` (with text `source`) and the modules it imports.
+fn compile_at(
+    src: &Path,
+    source: &str,
+    debug: bool,
+) -> (
+    Result<runx::Compiled, Vec<Diagnostic>>,
+    runx::PhaseTimes,
+    runx::modules::Sources,
+) {
+    runx::compile_source_timed(
+        src,
+        source,
+        runx::CompileOptions { debug },
+        &runx::modules::read_disk,
+    )
 }
 
 pub(crate) fn plural(n: usize, word: &str) -> String {
@@ -268,8 +286,7 @@ fn compile_file(
         .map_err(|e| format!("cannot read `{}`: {e}", src.display()))?;
     let file = src.display().to_string();
     let started = Instant::now();
-    let (result, times) =
-        runx::compile_timed_with(&source, runx::CompileOptions { debug: debug_info });
+    let (result, times, sources) = compile_at(src, &source, debug_info);
     let ms = |d: Option<Duration>| d.map(log::duration).unwrap_or_else(|| "-".into());
     vlog!(
         Build,
@@ -286,7 +303,7 @@ fn compile_file(
     let compiled = match result {
         Ok(c) => c,
         Err(diags) => {
-            print_diagnostics(&diags, &file, &source);
+            print_diagnostics(&diags, &file, &sources);
             let errors = diags.iter().filter(|d| d.is_error()).count();
             error!(
                 "Could not compile `{file}` due to {}",
@@ -312,7 +329,7 @@ fn compile_file(
         }
     }
     if !compiled.warnings.is_empty() {
-        print_diagnostics(&compiled.warnings, &file, &source);
+        print_diagnostics(&compiled.warnings, &file, &sources);
         warn!(
             "`{file}` generated {}",
             plural(compiled.warnings.len(), "warning")
@@ -321,8 +338,11 @@ fn compile_file(
     let cg_start = Instant::now();
     let debug_src = if debug_info {
         Some(codegen::debuginfo::DebugSource {
-            path: runx::absolute_path(src),
-            text: source.as_bytes().to_vec(),
+            files: sources
+                .files
+                .iter()
+                .map(|(p, t)| (p.clone(), t.as_bytes().to_vec()))
+                .collect(),
             comp_dir: current_dir()?,
         })
     } else {
@@ -452,10 +472,11 @@ fn cmd_single(o: Opts) -> CmdResult {
         let source = std::fs::read_to_string(&input)
             .map_err(|e| format!("cannot read `{}`: {e}", input.display()))?;
         let file = input.display().to_string();
-        let c = match runx::compile(&source) {
+        let (c, _, sources) = compile_at(&input, &source, false);
+        let c = match c {
             Ok(c) => c,
             Err(d) => {
-                print_diagnostics(&d, &file, &source);
+                print_diagnostics(&d, &file, &sources);
                 let n = d.iter().filter(|d| d.is_error()).count();
                 error!(
                     "Could not compile `{file}` due to {}",
@@ -464,7 +485,7 @@ fn cmd_single(o: Opts) -> CmdResult {
                 return Err(Failure::Reported);
             }
         };
-        print_diagnostics(&c.warnings, &file, &source);
+        print_diagnostics(&c.warnings, &file, &sources);
         match &o.output {
             Some(p) => {
                 std::fs::write(p, c.ir.to_string())
@@ -866,7 +887,18 @@ pub(crate) fn json_escape(s: &str) -> String {
 }
 
 /// One diagnostic in the `--message-format json` shape (shared by check / build / test).
-fn diag_json(file: &str, d: &Diagnostic) -> String {
+/// `file` is the entry file; diagnostics in modules name their own file.
+fn diag_json(file: &str, sources: &runx::modules::Sources, d: &Diagnostic) -> String {
+    let path;
+    let file = if d.span.file == 0 {
+        file
+    } else {
+        path = sources
+            .path(d.span.file)
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
+        &path
+    };
     format!(
         "{{\"file\":{},\"severity\":\"{}\",\"code\":\"{}\",\"message\":{},\"help\":{},\"line\":{},\"column\":{},\"length\":{}}}",
         json_escape(file),
@@ -887,10 +919,17 @@ fn diag_json(file: &str, d: &Diagnostic) -> String {
 fn diagnostics_json(src: &Path) -> Vec<String> {
     let file = src.display().to_string();
     match std::fs::read_to_string(src) {
-        Ok(source) => match runx::compile(&source) {
-            Ok(c) => c.warnings.iter().map(|d| diag_json(&file, d)).collect(),
-            Err(d) => d.iter().map(|d| diag_json(&file, d)).collect(),
-        },
+        Ok(source) => {
+            let (r, _, sources) = compile_at(src, &source, false);
+            match r {
+                Ok(c) => c
+                    .warnings
+                    .iter()
+                    .map(|d| diag_json(&file, &sources, d))
+                    .collect(),
+                Err(d) => d.iter().map(|d| diag_json(&file, &sources, d)).collect(),
+            }
+        }
         Err(_) => Vec::new(),
     }
 }
@@ -916,16 +955,20 @@ fn cmd_check(o: Opts) -> CmdResult {
     let source = std::fs::read_to_string(&src)
         .map_err(|e| format!("cannot read `{}`: {e}", src.display()))?;
     let file = src.display().to_string();
-    let (diags, ok) = match runx::compile(&source) {
+    let (r, _, sources) = compile_at(&src, &source, false);
+    let (diags, ok) = match r {
         Ok(c) => (c.warnings, true),
         Err(d) => (d, false),
     };
     if o.json {
-        let items: Vec<String> = diags.iter().map(|d| diag_json(&file, d)).collect();
+        let items: Vec<String> = diags
+            .iter()
+            .map(|d| diag_json(&file, &sources, d))
+            .collect();
         println!("{{\"diagnostics\":[{}]}}", items.join(","));
         return Ok(if ok { 0 } else { 1 });
     }
-    print_diagnostics(&diags, &file, &source);
+    print_diagnostics(&diags, &file, &sources);
     if ok {
         ok!(
             "No errors in `{file}`{}",
