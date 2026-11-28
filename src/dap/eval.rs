@@ -15,6 +15,8 @@ pub enum Val {
     Int(i64),
     Bool(bool),
     Str(String),
+    /// An array: element type name and the elements that were read.
+    Array(&'static str, Vec<Val>),
 }
 
 impl Val {
@@ -23,6 +25,7 @@ impl Val {
             Val::Int(_) => "int",
             Val::Bool(_) => "bool",
             Val::Str(_) => "string",
+            Val::Array(t, _) => t,
         }
     }
 
@@ -32,6 +35,11 @@ impl Val {
             Val::Int(v) => v.to_string(),
             Val::Bool(v) => v.to_string(),
             Val::Str(s) => quote(s),
+            Val::Array(_, items) => {
+                let shown: Vec<String> = items.iter().take(100).map(|v| v.display()).collect();
+                let more = if items.len() > 100 { ", …" } else { "" };
+                format!("[{}{more}] (len {})", shown.join(", "), items.len())
+            }
         }
     }
 }
@@ -96,6 +104,24 @@ pub fn eval_expr(e: &Expr, lookup: &dyn Fn(&str) -> Option<Val>) -> Result<Val, 
         ExprKind::Int(v) => Val::Int(*v),
         ExprKind::Bool(v) => Val::Bool(*v),
         ExprKind::Str(s) => Val::Str(s.clone()),
+        ExprKind::ArrayLit(_) => {
+            return Err("array literals are not evaluated in the debugger".into());
+        }
+        ExprKind::Index { base, index } => {
+            let i = int(eval_expr(index, lookup)?, "an index")?;
+            match eval_expr(base, lookup)? {
+                Val::Array(_, items) => items
+                    .get(usize::try_from(i).map_err(|_| format!("index {i} is out of bounds"))?)
+                    .cloned()
+                    .ok_or_else(|| format!("index {i} is out of bounds (len {})", items.len()))?,
+                other => {
+                    return Err(format!(
+                        "cannot index a value of type `{}`",
+                        other.type_name()
+                    ));
+                }
+            }
+        }
         ExprKind::Member { base, member } => {
             let name = format!("{}.{}", base.name, member.name);
             lookup(&name).ok_or_else(|| format!("cannot find `{name}` in this program"))?

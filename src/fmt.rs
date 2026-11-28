@@ -121,14 +121,17 @@ fn format_code(code: &str, tokens: &[Token]) -> String {
         }
         let unary = matches!(k, Minus | Not) && unary_context(prev);
         if let Some(p) = prev {
-            let space = if matches!(k, Comma | RParen | Dot | DotDot | DotDotEq)
-                || matches!(p, LParen | Dot | DotDot | DotDotEq)
+            let space = if matches!(k, Comma | RParen | RBracket | Dot | DotDot | DotDotEq)
+                || matches!(p, LParen | LBracket | Dot | DotDot | DotDotEq)
                 || prev_unary
             {
                 false
             } else if *k == LParen {
                 // `f(` and `add(int a)` stay together; `if (`, `= (` get a space.
                 !matches!(p, Ident(_))
+            } else if *k == LBracket {
+                // `xs[i]`, `f()[0]`, `int[]` stay together; `= [1, 2]` gets a space.
+                !matches!(p, Ident(_) | RParen | RBracket)
             } else {
                 // Binary / assignment operators, `,`, words and literals.
                 true
@@ -282,6 +285,17 @@ mod tests {
             format_source("--main\nint a=1\nint b=a- -a\nint c=(a)-1\nreturn\n--end\n").unwrap();
         assert!(out.contains("int b = a - -a"), "{out}");
         assert!(out.contains("int c = (a) - 1"), "{out}");
+    }
+
+    #[test]
+    fn arrays() {
+        let out = format_source(
+            "--init using array\n--main\nint[] xs=[1,2 ,3]\nxs[ 0 ]+=xs [1]*2\nio.print(f()[0])\n--end\n",
+        )
+        .unwrap();
+        assert!(out.contains("    int[] xs = [1, 2, 3]\n"), "{out}");
+        assert!(out.contains("    xs[0] += xs[1] * 2\n"), "{out}");
+        assert!(out.contains("io.print(f()[0])"), "{out}");
     }
 
     #[test]

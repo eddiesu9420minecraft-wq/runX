@@ -76,6 +76,23 @@ fn norm(p: &str) -> String {
     p.replace('/', "\\").to_lowercase()
 }
 
+/// What a variable holds, from its PDB type.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+    Int,
+    Bool,
+    Str,
+    /// A pointer to an array header `{ len, cap, data }` (element kind).
+    Array(ElemKind),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ElemKind {
+    Int,
+    Bool,
+    Str,
+}
+
 #[derive(Clone, Debug)]
 struct Row {
     addr: u64,
@@ -152,7 +169,7 @@ struct Engine {
     base: u64,
     rows: Vec<Row>,
     funcs: Vec<Func>,
-    globals: Vec<(String, u64, u64)>,
+    globals: Vec<(String, u64, Kind)>,
     installed: HashMap<u64, u8>,
     user: Vec<UserBp>,
     temps: HashSet<u64>,
@@ -381,8 +398,8 @@ impl Engine {
                         size: s.size as u64,
                     });
                 } else if s.tag == SYMTAG_DATA && s.flags & SYMFLAG_REGREL_FLAG == 0 {
-                    let len = self.type_len(s.type_index);
-                    self.globals.push((s.name, s.address, len));
+                    let kind = self.kind_of(s.type_index);
+                    self.globals.push((s.name, s.address, kind));
                 }
             }
             self.funcs.sort_by_key(|f| f.start);
@@ -407,6 +424,60 @@ impl Engine {
             );
         }
         len
+    }
+
+    fn type_info_u32(&self, ti: u32, what: IMAGEHLP_SYMBOL_TYPE_INFO) -> u32 {
+        let mut v: u32 = 0;
+        unsafe {
+            SymGetTypeInfo(
+                self.hp,
+                self.base,
+                ti,
+                what,
+                &mut v as *mut u32 as *mut c_void,
+            );
+        }
+        v
+    }
+
+    fn type_name(&self, ti: u32) -> String {
+        let mut p: *mut u16 = std::ptr::null_mut();
+        unsafe {
+            if SymGetTypeInfo(
+                self.hp,
+                self.base,
+                ti,
+                TI_GET_SYMNAME,
+                &mut p as *mut *mut u16 as *mut c_void,
+            ) == 0
+                || p.is_null()
+            {
+                return String::new();
+            }
+            let s = from_wide(p);
+            windows_sys::Win32::Foundation::LocalFree(p as *mut c_void);
+            s
+        }
+    }
+
+    /// The runX kind of a PDB type: by size, and pointers to `int[]` / `bool[]` /
+    /// `string[]` headers are arrays.
+    fn kind_of(&self, ti: u32) -> Kind {
+        const SYMTAG_POINTER: u32 = 14;
+        if self.type_info_u32(ti, TI_GET_SYMTAG) == SYMTAG_POINTER {
+            let pointee = self.type_info_u32(ti, TI_GET_TYPEID);
+            match self.type_name(pointee).as_str() {
+                "int[]" => return Kind::Array(ElemKind::Int),
+                "bool[]" => return Kind::Array(ElemKind::Bool),
+                "string[]" => return Kind::Array(ElemKind::Str),
+                _ => {}
+            }
+        }
+        match self.type_len(ti) {
+            1 => Kind::Bool,
+            16 => Kind::Str,
+            _ => Kind::Int,
+        }
     }
 
     fn func_at(&self, addr: u64) -> Option<&Func> {
@@ -516,14 +587,31 @@ impl Engine {
         out
     }
 
-    fn read_value(&self, addr: u64, len: u64) -> Val {
-        match len {
-            1 => {
+    fn read_value(&self, addr: u64, kind: Kind) -> Val {
+        match kind {
+            Kind::Array(e) => {
+                let hdr = self.read_u64(addr).unwrap_or(0);
+                if hdr == 0 {
+                    return Val::Array("array", Vec::new());
+                }
+                let len = self.read_u64(hdr).unwrap_or(0).min(10_000);
+                let data = self.read_u64(hdr + 16).unwrap_or(0);
+                let (stride, ek, name) = match e {
+                    ElemKind::Int => (8, Kind::Int, "int[]"),
+                    ElemKind::Bool => (8, Kind::Bool, "bool[]"),
+                    ElemKind::Str => (16, Kind::Str, "string[]"),
+                };
+                let items = (0..len)
+                    .map(|i| self.read_value(data + i * stride, ek))
+                    .collect();
+                Val::Array(name, items)
+            }
+            Kind::Bool => {
                 let mut b = [0u8; 1];
                 self.read(addr, &mut b);
                 Val::Bool(b[0] != 0)
             }
-            16 => {
+            Kind::Str => {
                 let ptr = self.read_u64(addr).unwrap_or(0);
                 let n = self.read_u64(addr + 8).unwrap_or(0).min(1 << 20) as usize;
                 let mut buf = vec![0u8; n];
@@ -559,7 +647,7 @@ impl Engine {
             .filter(|s| s.flags & SYMFLAG_REGREL_FLAG != 0 && s.register == 334)
             .map(|s| {
                 let addr = fr.rbp.wrapping_add(s.address as i64 as u64);
-                (s.name, self.read_value(addr, self.type_len(s.type_index)))
+                (s.name, self.read_value(addr, self.kind_of(s.type_index)))
             })
             .collect()
     }
@@ -567,7 +655,7 @@ impl Engine {
     fn global_values(&self) -> Vec<(String, Val)> {
         self.globals
             .iter()
-            .map(|(n, a, len)| (n.clone(), self.read_value(*a, *len)))
+            .map(|(n, a, kind)| (n.clone(), self.read_value(*a, *kind)))
             .collect()
     }
 }

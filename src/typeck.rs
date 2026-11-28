@@ -16,7 +16,7 @@ use crate::ast::{
 };
 use crate::diagnostic::{Diagnostic, Span};
 use crate::stdlib::{self, Builtin, Param};
-use crate::types::Type;
+use crate::types::{Elem, Type};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Local {
@@ -94,6 +94,13 @@ pub enum TStmt {
     },
     Assign {
         place: Place,
+        value: TExpr,
+    },
+    /// `array[index] = value`, or `array[index] op= value` (index evaluated once)
+    IndexStore {
+        array: TExpr,
+        index: TExpr,
+        op: Option<BinOp>,
         value: TExpr,
     },
     Expr(TExpr),
@@ -260,6 +267,16 @@ pub enum TExprKind {
         builtin: Builtin,
         args: Vec<TExpr>,
     },
+    /// `[a, b, c]`
+    ArrayLit {
+        elem: Elem,
+        items: Vec<TExpr>,
+    },
+    /// `array[index]` (bounds-checked at run time)
+    Index {
+        base: Box<TExpr>,
+        index: Box<TExpr>,
+    },
     /// 呼叫自訂函數
     FnCall {
         func: usize,
@@ -299,7 +316,11 @@ pub fn const_eval(e: &TExpr, globals: &[Const]) -> Result<Const, ConstError> {
         TExprKind::Bool(v) => Const::Bool(*v),
         TExprKind::Str(s) => Const::Str(s.clone()),
         TExprKind::Global(id) => globals.get(*id).cloned().ok_or(NotConstant)?,
-        TExprKind::Local(_) | TExprKind::Call { .. } | TExprKind::FnCall { .. } => {
+        TExprKind::Local(_)
+        | TExprKind::Call { .. }
+        | TExprKind::FnCall { .. }
+        | TExprKind::ArrayLit { .. }
+        | TExprKind::Index { .. } => {
             return Err(NotConstant);
         }
         TExprKind::Neg(inner) => Const::Int(int(inner)?.wrapping_neg()),
@@ -481,6 +502,16 @@ impl Checker {
         match name {
             "int" => Some(Type::Int),
             "bool" => Some(Type::Bool),
+            n if n.ends_with("[]") => {
+                let elem = self.resolve_type(&n[..n.len() - 2], span)?;
+                match Elem::of(elem) {
+                    Some(e) => Some(Type::Array(e)),
+                    None => {
+                        self.err("E0209", format!("unknown type `{n}`"), span);
+                        None
+                    }
+                }
+            }
             "string" => {
                 if !self.is_loaded("string") {
                     self.err_help(
@@ -497,7 +528,7 @@ impl Checker {
                     "E0209",
                     format!("unknown type `{other}`"),
                     span,
-                    "the available types are `int`, `bool` and `string`",
+                    "the available types are `int`, `bool`, `string` and arrays of them (`int[]`)",
                 );
                 None
             }
@@ -721,7 +752,16 @@ impl Checker {
                 continue;
             };
             match param {
-                Param::Printable => {}
+                Param::Printable if t.ty.is_basic() => {}
+                Param::Printable => {
+                    self.err_help(
+                        "E0206",
+                        format!("mismatched types: expected `int`, `bool` or `string`, found `{}`", t.ty),
+                        arg.span,
+                        "print the elements one by one, e.g. `for i in 0..array.len(xs) { io.print(xs[i]) }`",
+                    );
+                    ok = false;
+                }
                 Param::Exact(want) if *want == t.ty => {}
                 Param::Exact(want) => {
                     self.err(
@@ -835,8 +875,17 @@ impl Checker {
         }
         match op {
             BinOp::Eq | BinOp::Ne => {
-                if l == r {
+                if l == r && l.is_basic() {
                     return Some(Type::Bool);
+                }
+                if l == r {
+                    self.err_help(
+                        "E0211",
+                        msg(),
+                        span,
+                        "arrays are compared element by element in a loop; `==` would only compare which array it is",
+                    );
+                    return None;
                 }
                 self.err_help(
                     "E0206",
@@ -952,6 +1001,188 @@ impl Checker {
                 })
             }
             ExprKind::FnCall { function, args } => self.fn_call(function, args, e.span),
+            ExprKind::ArrayLit(items) => {
+                let mut titems = Vec::new();
+                for it in items {
+                    titems.push(self.value(it));
+                }
+                let Some(first) = titems.first().cloned().flatten() else {
+                    if items.is_empty() {
+                        self.err_help(
+                            "E0237",
+                            "cannot infer the element type of an empty array `[]`",
+                            e.span,
+                            "use `array.new(0, 0)` for an empty `int[]` (or `array.new(0, \"\")` for `string[]`)",
+                        );
+                    }
+                    return None;
+                };
+                let Some(elem) = Elem::of(first.ty) else {
+                    self.err(
+                        "E0206",
+                        format!("an array cannot hold `{}` values", first.ty),
+                        items[0].span,
+                    );
+                    return None;
+                };
+                let mut out = Vec::new();
+                for (it, t) in items.iter().zip(titems) {
+                    let t = t?;
+                    if t.ty != elem.ty() {
+                        self.err(
+                            "E0206",
+                            format!(
+                                "mismatched types: this array holds `{}`, found `{}`",
+                                elem.ty(),
+                                t.ty
+                            ),
+                            it.span,
+                        );
+                        return None;
+                    }
+                    out.push(t);
+                }
+                Some(TExpr {
+                    kind: TExprKind::ArrayLit { elem, items: out },
+                    ty: Type::Array(elem),
+                })
+            }
+            ExprKind::Index { base, index } => {
+                let (b, i) = (self.value(base), self.value(index));
+                let (b, i) = (b?, i?);
+                let Type::Array(elem) = b.ty else {
+                    self.err(
+                        "E0211",
+                        format!("cannot index a value of type `{}`", b.ty),
+                        base.span,
+                    );
+                    return None;
+                };
+                if i.ty != Type::Int {
+                    self.err(
+                        "E0206",
+                        format!("mismatched types: an index must be `int`, found `{}`", i.ty),
+                        index.span,
+                    );
+                    return None;
+                }
+                Some(TExpr {
+                    kind: TExprKind::Index {
+                        base: Box::new(b),
+                        index: Box::new(i),
+                    },
+                    ty: elem.ty(),
+                })
+            }
+            ExprKind::Call {
+                library,
+                function,
+                args,
+            } if library.name == "array" && self.module_alias("array").is_none() => {
+                if !self.is_loaded("array") {
+                    self.err_help(
+                        "E0203",
+                        "library `array` is not loaded",
+                        library.span,
+                        "add `--init using array` at the top of the file",
+                    );
+                    return None;
+                }
+                let d = self.lib_def("array", None);
+                self.add_ref(library.span, d);
+                let (builtin, n) = match function.name.as_str() {
+                    "new" => (Builtin::ArrayNew, 2),
+                    "len" => (Builtin::ArrayLen, 1),
+                    "push" => (Builtin::ArrayPush, 2),
+                    other => {
+                        self.err_help(
+                            "E0204",
+                            format!("library `array` has no function named `{other}`"),
+                            function.span,
+                            "available functions in `array`: `new`, `len`, `push`",
+                        );
+                        return None;
+                    }
+                };
+                let d = self.lib_def("array", Some(&function.name));
+                self.add_ref(function.span, d);
+                if args.len() != n {
+                    self.err(
+                        "E0205",
+                        format!(
+                            "`array.{}` takes {} but {} supplied",
+                            function.name,
+                            count(n, "argument"),
+                            supplied(args.len())
+                        ),
+                        e.span,
+                    );
+                    return None;
+                }
+                let targs: Vec<Option<TExpr>> = args.iter().map(|a| self.value(a)).collect();
+                let targs: Vec<TExpr> = targs.into_iter().collect::<Option<_>>()?;
+                let ty = match builtin {
+                    Builtin::ArrayNew => {
+                        if targs[0].ty != Type::Int {
+                            self.err(
+                                "E0206",
+                                format!(
+                                    "mismatched types: the count must be `int`, found `{}`",
+                                    targs[0].ty
+                                ),
+                                args[0].span,
+                            );
+                            return None;
+                        }
+                        let Some(elem) = Elem::of(targs[1].ty) else {
+                            self.err(
+                                "E0206",
+                                format!("an array cannot hold `{}` values", targs[1].ty),
+                                args[1].span,
+                            );
+                            return None;
+                        };
+                        Type::Array(elem)
+                    }
+                    _ => {
+                        let Type::Array(elem) = targs[0].ty else {
+                            self.err(
+                                "E0206",
+                                format!(
+                                    "mismatched types: expected an array, found `{}`",
+                                    targs[0].ty
+                                ),
+                                args[0].span,
+                            );
+                            return None;
+                        };
+                        if builtin == Builtin::ArrayPush {
+                            if targs[1].ty != elem.ty() {
+                                self.err(
+                                    "E0206",
+                                    format!(
+                                        "mismatched types: this array holds `{}`, found `{}`",
+                                        elem.ty(),
+                                        targs[1].ty
+                                    ),
+                                    args[1].span,
+                                );
+                                return None;
+                            }
+                            Type::Void
+                        } else {
+                            Type::Int
+                        }
+                    }
+                };
+                Some(TExpr {
+                    kind: TExprKind::Call {
+                        builtin,
+                        args: targs,
+                    },
+                    ty,
+                })
+            }
             ExprKind::Member { base, member } => {
                 let Some(m) = self.module_alias(&base.name) else {
                     self.err_help(
@@ -1227,6 +1458,66 @@ impl Checker {
                 }
                 Some(TStmt::Let {
                     local: id,
+                    value: v,
+                })
+            }
+            Stmt::IndexAssign {
+                target,
+                index,
+                op,
+                value,
+            } => {
+                let (i, v) = (self.value(index), self.value(value));
+                let Some(place) = self.lookup(&target.name) else {
+                    self.unknown_variable(&target.name, target.span);
+                    return None;
+                };
+                self.ref_place(place, target.span);
+                let array = self.place_expr(place);
+                let Type::Array(elem) = array.ty else {
+                    self.err(
+                        "E0211",
+                        format!("cannot index a value of type `{}`", array.ty),
+                        target.span,
+                    );
+                    return None;
+                };
+                let (i, v) = (i?, v?);
+                if i.ty != Type::Int {
+                    self.err(
+                        "E0206",
+                        format!("mismatched types: an index must be `int`, found `{}`", i.ty),
+                        index.span,
+                    );
+                    return None;
+                }
+                match op {
+                    None if v.ty != elem.ty() => {
+                        self.err(
+                            "E0206",
+                            format!(
+                                "mismatched types: this array holds `{}`, found `{}`",
+                                elem.ty(),
+                                v.ty
+                            ),
+                            value.span,
+                        );
+                        return None;
+                    }
+                    Some(op) if elem != Elem::Int || v.ty != Type::Int => {
+                        self.err(
+                            "E0211",
+                            format!("`{}=` needs `int` on both sides", op.symbol()),
+                            value.span,
+                        );
+                        return None;
+                    }
+                    _ => {}
+                }
+                Some(TStmt::IndexStore {
+                    array,
+                    index: i,
+                    op: *op,
                     value: v,
                 })
             }

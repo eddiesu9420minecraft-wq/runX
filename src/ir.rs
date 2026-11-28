@@ -21,7 +21,7 @@ use crate::stdlib::Builtin;
 use crate::typeck::{
     Const, ExternSym, Place, TExpr, TExprKind, TFunction, TStmt, TypedProgram, const_eval,
 };
-use crate::types::Type;
+use crate::types::{Elem, Type};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IrType {
@@ -30,6 +30,19 @@ pub enum IrType {
     Bool,
     /// 字串：(指標, 位元組長度)。字串內容一律以 NUL 結尾（長度不含 NUL）。
     Str,
+    /// An array: a pointer to its header `{ len, cap, data }` on the heap.
+    Arr(Elem),
+}
+
+impl IrType {
+    /// The IR type of an array element.
+    pub fn of_elem(e: Elem) -> IrType {
+        match e {
+            Elem::Int => IrType::I64,
+            Elem::Bool => IrType::Bool,
+            Elem::Str => IrType::Str,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -176,6 +189,43 @@ pub enum Inst {
         end: VReg,
         inclusive: bool,
         body: Vec<Inst>,
+    },
+    /// A new array holding `items`.
+    ArrayNew {
+        dst: VReg,
+        elem: Elem,
+        items: Vec<VReg>,
+    },
+    /// A new array of `count` copies of `value` (`count < 0` is a run-time error).
+    ArrayFill {
+        dst: VReg,
+        elem: Elem,
+        count: VReg,
+        value: VReg,
+    },
+    /// `dst = arr[index]`, bounds-checked (run-time error when out of bounds).
+    ArrayGet {
+        dst: VReg,
+        elem: Elem,
+        arr: VReg,
+        index: VReg,
+    },
+    /// `arr[index] = value`, bounds-checked.
+    ArraySet {
+        elem: Elem,
+        arr: VReg,
+        index: VReg,
+        value: VReg,
+    },
+    ArrayLen {
+        dst: VReg,
+        arr: VReg,
+    },
+    /// Append `value` (the element storage grows by doubling).
+    ArrayPush {
+        elem: Elem,
+        arr: VReg,
+        value: VReg,
     },
     /// Leave the innermost loop.
     Break,
@@ -324,6 +374,7 @@ fn ir_type(t: Type) -> Option<IrType> {
         Type::Bool => Some(IrType::Bool),
         Type::Str => Some(IrType::Str),
         Type::Void => None,
+        Type::Array(e) => Some(IrType::Arr(e)),
     }
 }
 
@@ -464,6 +515,70 @@ impl FnLowerer<'_> {
                 });
                 dst
             }
+            TExprKind::ArrayLit { elem, items } => {
+                let items: Vec<VReg> = items.iter().map(|i| self.value(i)).collect();
+                let dst = self.vreg(IrType::Arr(*elem));
+                self.emit(Inst::ArrayNew {
+                    dst,
+                    elem: *elem,
+                    items,
+                });
+                Some(dst)
+            }
+            TExprKind::Index { base, index } => {
+                let Type::Array(elem) = base.ty else {
+                    unreachable!("type checking: only arrays are indexed")
+                };
+                let arr = self.value(base);
+                let index = self.value(index);
+                let dst = self.vreg(IrType::of_elem(elem));
+                self.emit(Inst::ArrayGet {
+                    dst,
+                    elem,
+                    arr,
+                    index,
+                });
+                Some(dst)
+            }
+            TExprKind::Call {
+                builtin: b @ (Builtin::ArrayNew | Builtin::ArrayLen | Builtin::ArrayPush),
+                args,
+            } => {
+                let a0 = self.value(&args[0]);
+                match b {
+                    Builtin::ArrayNew => {
+                        let Type::Array(elem) = e.ty else {
+                            unreachable!()
+                        };
+                        let value = self.value(&args[1]);
+                        let dst = self.vreg(IrType::Arr(elem));
+                        self.emit(Inst::ArrayFill {
+                            dst,
+                            elem,
+                            count: a0,
+                            value,
+                        });
+                        Some(dst)
+                    }
+                    Builtin::ArrayLen => {
+                        let dst = self.vreg(IrType::I64);
+                        self.emit(Inst::ArrayLen { dst, arr: a0 });
+                        Some(dst)
+                    }
+                    _ => {
+                        let Type::Array(elem) = args[0].ty else {
+                            unreachable!()
+                        };
+                        let value = self.value(&args[1]);
+                        self.emit(Inst::ArrayPush {
+                            elem,
+                            arr: a0,
+                            value,
+                        });
+                        None
+                    }
+                }
+            }
             TExprKind::Call { builtin, args } => {
                 let arg = self.value(&args[0]);
                 match builtin {
@@ -497,6 +612,9 @@ impl FnLowerer<'_> {
                         let dst = self.vreg(IrType::I64);
                         self.emit(Inst::Shell { dst, cmd: arg });
                         Some(dst)
+                    }
+                    Builtin::ArrayNew | Builtin::ArrayLen | Builtin::ArrayPush => {
+                        unreachable!("array builtins are lowered above")
                     }
                 }
             }
@@ -612,6 +730,53 @@ impl FnLowerer<'_> {
             }
             TStmt::Expr(e) => {
                 self.expr(e);
+            }
+            TStmt::IndexStore {
+                array,
+                index,
+                op,
+                value,
+            } => {
+                let Type::Array(elem) = array.ty else {
+                    unreachable!()
+                };
+                let arr = self.value(array);
+                let idx = self.value(index);
+                let v = self.value(value);
+                let value = match op {
+                    None => v,
+                    Some(op) => {
+                        // xs[i] op= v: the index is evaluated once.
+                        let old = self.vreg(IrType::I64);
+                        self.emit(Inst::ArrayGet {
+                            dst: old,
+                            elem,
+                            arr,
+                            index: idx,
+                        });
+                        let dst = self.vreg(IrType::I64);
+                        let op = match op {
+                            BinOp::Add => IrBinOp::Add,
+                            BinOp::Sub => IrBinOp::Sub,
+                            BinOp::Mul => IrBinOp::Mul,
+                            BinOp::Div => IrBinOp::Div,
+                            _ => IrBinOp::Rem,
+                        };
+                        self.emit(Inst::Bin {
+                            dst,
+                            op,
+                            lhs: old,
+                            rhs: v,
+                        });
+                        dst
+                    }
+                };
+                self.emit(Inst::ArraySet {
+                    elem,
+                    arr,
+                    index: idx,
+                    value,
+                });
             }
             TStmt::Return(value) => {
                 let src = value.as_ref().and_then(|v| self.expr(v));
@@ -869,6 +1034,9 @@ impl fmt::Display for IrType {
             IrType::I64 => "i64",
             IrType::Bool => "bool",
             IrType::Str => "str",
+            IrType::Arr(Elem::Int) => "i64[]",
+            IrType::Arr(Elem::Bool) => "bool[]",
+            IrType::Arr(Elem::Str) => "str[]",
         })
     }
 }
@@ -977,6 +1145,21 @@ fn fmt_body(
                 fmt_body(f, m, vregs, body, depth + 1)?;
                 writeln!(f, "{pad}}}")?;
             }
+            Inst::ArrayNew { dst, items, .. } => {
+                let items: Vec<String> = items.iter().map(|i| i.to_string()).collect();
+                writeln!(f, "{dst}: {} = array.new [{}]", t(dst), items.join(", "))?
+            }
+            Inst::ArrayFill {
+                dst, count, value, ..
+            } => writeln!(f, "{dst}: {} = array.fill {count}, {value}", t(dst))?,
+            Inst::ArrayGet {
+                dst, arr, index, ..
+            } => writeln!(f, "{dst}: {} = array.get {arr}[{index}]", t(dst))?,
+            Inst::ArraySet {
+                arr, index, value, ..
+            } => writeln!(f, "array.set {arr}[{index}], {value}")?,
+            Inst::ArrayLen { dst, arr } => writeln!(f, "{dst}: i64 = array.len {arr}")?,
+            Inst::ArrayPush { arr, value, .. } => writeln!(f, "array.push {arr}, {value}")?,
             Inst::Break => writeln!(f, "break")?,
             Inst::Continue => writeln!(f, "continue")?,
             Inst::Line { line, col, file } => writeln!(f, "; line {line}:{col} (file {file})")?,

@@ -25,6 +25,7 @@ use target_lexicon::Triple;
 
 use crate::ir::{GlobalInit, Inst, IrBinOp, IrCmp, IrGlobal, IrModule, IrType, VReg};
 use crate::target::{Arch, Os, Target};
+use crate::types::Elem;
 
 use runtime::Rt;
 
@@ -234,7 +235,13 @@ fn flat(t: IrType) -> &'static [types::Type] {
         IrType::I64 => &[types::I64],
         IrType::Bool => &[types::I8],
         IrType::Str => &[types::I64, types::I64],
+        IrType::Arr(_) => &[types::I64],
     }
+}
+
+/// Bytes per array element (a `bool` takes a full word; a string is pointer + length).
+fn stride(e: Elem) -> i64 {
+    if e == Elem::Str { 16 } else { 8 }
 }
 
 /// 自訂函數的符號名稱：加上前綴以免與執行期或系統函式衝突。
@@ -363,6 +370,103 @@ impl FnState<'_> {
         self.regs[r][0]
     }
 
+    /// A run-time error: print `msg` to stderr and exit with code 1.
+    fn fail_with(&self, b: &mut FunctionBuilder, m: &mut ObjectModule, msg: DataId, len: usize) {
+        let rt = self.cx.rt;
+        rt.write_data(b, m, STDERR, msg, len);
+        let one = b.ins().iconst(types::I32, 1);
+        rt.exit(b, m, one);
+    }
+
+    fn alloc(&self, b: &mut FunctionBuilder, m: &mut ObjectModule, size: Value) -> Value {
+        let f = m.declare_func_in_func(self.cx.rt.alloc.expect("alloc"), b.func);
+        let c = b.ins().call(f, &[size]);
+        b.inst_results(c)[0]
+    }
+
+    /// A new array header `{ len, cap, data }` with room for `cap` (≥ 1) elements.
+    fn new_array(
+        &self,
+        b: &mut FunctionBuilder,
+        m: &mut ObjectModule,
+        elem: Elem,
+        len: Value,
+        cap: Value,
+    ) -> Value {
+        // More than 2^52 elements cannot exist (and `cap * stride` must not overflow).
+        let too_big = b.ins().icmp_imm_s(IntCC::SignedGreaterThan, cap, 1 << 52);
+        let ok = b.create_block();
+        let fail = b.create_block();
+        b.ins().brif(too_big, fail, &[], ok, &[]);
+        b.switch_to_block(fail);
+        self.fail_with(
+            b,
+            m,
+            self.cx.rt.oom_msg.expect("oom message"),
+            runtime::OOM_MSG.len(),
+        );
+        b.switch_to_block(ok);
+        let hdr_size = b.ins().iconst(types::I64, 24);
+        let hdr = self.alloc(b, m, hdr_size);
+        let bytes = b.ins().imul_imm_s(cap, stride(elem));
+        let data = self.alloc(b, m, bytes);
+        b.ins().store(runtime::flags(), len, hdr, 0);
+        b.ins().store(runtime::flags(), cap, hdr, 8);
+        b.ins().store(runtime::flags(), data, hdr, 16);
+        hdr
+    }
+
+    fn store_elem(b: &mut FunctionBuilder, elem: Elem, addr: Value, vals: &[Value]) {
+        match elem {
+            Elem::Str => {
+                b.ins().store(runtime::flags(), vals[0], addr, 0);
+                b.ins().store(runtime::flags(), vals[1], addr, 8);
+            }
+            _ => {
+                b.ins().store(runtime::flags(), vals[0], addr, 0);
+            }
+        }
+    }
+
+    fn load_elem(b: &mut FunctionBuilder, elem: Elem, addr: Value) -> Vec<Value> {
+        match elem {
+            Elem::Int => vec![b.ins().load(types::I64, runtime::flags(), addr, 0)],
+            Elem::Bool => vec![b.ins().load(types::I8, runtime::flags(), addr, 0)],
+            Elem::Str => vec![
+                b.ins().load(types::I64, runtime::flags(), addr, 0),
+                b.ins().load(types::I64, runtime::flags(), addr, 8),
+            ],
+        }
+    }
+
+    /// Address of `arr[index]` after the bounds check (out of bounds: run-time error).
+    fn elem_addr(
+        &self,
+        b: &mut FunctionBuilder,
+        m: &mut ObjectModule,
+        elem: Elem,
+        arr: Value,
+        index: Value,
+    ) -> Value {
+        let len = b.ins().load(types::I64, runtime::flags(), arr, 0);
+        // Unsigned comparison: a negative index is also out of bounds.
+        let inside = b.ins().icmp(IntCC::UnsignedLessThan, index, len);
+        let ok = b.create_block();
+        let fail = b.create_block();
+        b.ins().brif(inside, ok, &[], fail, &[]);
+        b.switch_to_block(fail);
+        self.fail_with(
+            b,
+            m,
+            self.cx.rt.index_msg.expect("index message"),
+            runtime::INDEX_MSG.len(),
+        );
+        b.switch_to_block(ok);
+        let data = b.ins().load(types::I64, runtime::flags(), arr, 16);
+        let off = b.ins().imul_imm_s(index, stride(elem));
+        b.ins().iadd(data, off)
+    }
+
     fn load_local(&self, b: &mut FunctionBuilder, local: usize) -> Vec<Value> {
         match &self.vars[local] {
             Store::Vars(vs) => vs.iter().map(|v| b.use_var(*v)).collect(),
@@ -463,6 +567,136 @@ impl FnState<'_> {
             Inst::StoreLocal { local, src } => {
                 let vals = self.regs[src].clone();
                 self.store_local(b, *local, &vals);
+            }
+            Inst::ArrayNew { dst, elem, items } => {
+                let n = b.ins().iconst(i64t, items.len() as i64);
+                let cap = b.ins().iconst(i64t, items.len().max(1) as i64);
+                let arr = self.new_array(b, m, *elem, n, cap);
+                let data = b.ins().load(i64t, runtime::flags(), arr, 16);
+                for (k, it) in items.iter().enumerate() {
+                    let addr = b.ins().iadd_imm_s(data, k as i64 * stride(*elem));
+                    let vals = self.regs[it].clone();
+                    Self::store_elem(b, *elem, addr, &vals);
+                }
+                self.regs.insert(*dst, vec![arr]);
+            }
+            Inst::ArrayFill {
+                dst,
+                elem,
+                count,
+                value,
+            } => {
+                let n = self.val(count);
+                let neg = b.ins().icmp_imm_s(IntCC::SignedLessThan, n, 0);
+                let ok = b.create_block();
+                let fail = b.create_block();
+                b.ins().brif(neg, fail, &[], ok, &[]);
+                b.switch_to_block(fail);
+                self.fail_with(
+                    b,
+                    m,
+                    rt.neg_size_msg.expect("size message"),
+                    runtime::NEG_SIZE_MSG.len(),
+                );
+                b.switch_to_block(ok);
+                let one = b.ins().iconst(i64t, 1);
+                let small = b.ins().icmp(IntCC::SignedLessThan, n, one);
+                let cap = b.ins().select(small, one, n);
+                let arr = self.new_array(b, m, *elem, n, cap);
+                let data = b.ins().load(i64t, runtime::flags(), arr, 16);
+                // for k in 0..n: data[k] = value
+                let head = b.create_block();
+                let body = b.create_block();
+                let exit = b.create_block();
+                b.append_block_param(head, i64t);
+                let zero = b.ins().iconst(i64t, 0);
+                b.ins().jump(head, &[zero.into()]);
+                b.switch_to_block(head);
+                let k = b.block_params(head)[0];
+                let more = b.ins().icmp(IntCC::SignedLessThan, k, n);
+                b.ins().brif(more, body, &[], exit, &[]);
+                b.switch_to_block(body);
+                let off = b.ins().imul_imm_s(k, stride(*elem));
+                let addr = b.ins().iadd(data, off);
+                let vals = self.regs[value].clone();
+                Self::store_elem(b, *elem, addr, &vals);
+                let k1 = b.ins().iadd_imm_s(k, 1);
+                b.ins().jump(head, &[k1.into()]);
+                b.switch_to_block(exit);
+                self.regs.insert(*dst, vec![arr]);
+            }
+            Inst::ArrayGet {
+                dst,
+                elem,
+                arr,
+                index,
+            } => {
+                let (a, i) = (self.val(arr), self.val(index));
+                let addr = self.elem_addr(b, m, *elem, a, i);
+                let vals = Self::load_elem(b, *elem, addr);
+                self.regs.insert(*dst, vals);
+            }
+            Inst::ArraySet {
+                elem,
+                arr,
+                index,
+                value,
+            } => {
+                let (a, i) = (self.val(arr), self.val(index));
+                let addr = self.elem_addr(b, m, *elem, a, i);
+                let vals = self.regs[value].clone();
+                Self::store_elem(b, *elem, addr, &vals);
+            }
+            Inst::ArrayLen { dst, arr } => {
+                let a = self.val(arr);
+                let len = b.ins().load(i64t, runtime::flags(), a, 0);
+                self.regs.insert(*dst, vec![len]);
+            }
+            Inst::ArrayPush { elem, arr, value } => {
+                let a = self.val(arr);
+                let len = b.ins().load(i64t, runtime::flags(), a, 0);
+                let cap = b.ins().load(i64t, runtime::flags(), a, 8);
+                let full = b.ins().icmp(IntCC::Equal, len, cap);
+                let grow = b.create_block();
+                let store = b.create_block();
+                b.ins().brif(full, grow, &[], store, &[]);
+                // Grow: twice the capacity, copy the elements word by word.
+                b.switch_to_block(grow);
+                let new_cap = b.ins().imul_imm_s(cap, 2);
+                let bytes = b.ins().imul_imm_s(new_cap, stride(*elem));
+                let new_data = self.alloc(b, m, bytes);
+                let old_data = b.ins().load(i64t, runtime::flags(), a, 16);
+                let words = b.ins().imul_imm_s(len, stride(*elem) / 8);
+                let head = b.create_block();
+                let body = b.create_block();
+                let done = b.create_block();
+                b.append_block_param(head, i64t);
+                let zero = b.ins().iconst(i64t, 0);
+                b.ins().jump(head, &[zero.into()]);
+                b.switch_to_block(head);
+                let k = b.block_params(head)[0];
+                let more = b.ins().icmp(IntCC::SignedLessThan, k, words);
+                b.ins().brif(more, body, &[], done, &[]);
+                b.switch_to_block(body);
+                let off = b.ins().imul_imm_s(k, 8);
+                let src = b.ins().iadd(old_data, off);
+                let dst_p = b.ins().iadd(new_data, off);
+                let w = b.ins().load(i64t, runtime::flags(), src, 0);
+                b.ins().store(runtime::flags(), w, dst_p, 0);
+                let k1 = b.ins().iadd_imm_s(k, 1);
+                b.ins().jump(head, &[k1.into()]);
+                b.switch_to_block(done);
+                b.ins().store(runtime::flags(), new_data, a, 16);
+                b.ins().store(runtime::flags(), new_cap, a, 8);
+                b.ins().jump(store, &[]);
+                b.switch_to_block(store);
+                let data = b.ins().load(i64t, runtime::flags(), a, 16);
+                let off = b.ins().imul_imm_s(len, stride(*elem));
+                let addr = b.ins().iadd(data, off);
+                let vals = self.regs[value].clone();
+                Self::store_elem(b, *elem, addr, &vals);
+                let len1 = b.ins().iadd_imm_s(len, 1);
+                b.ins().store(runtime::flags(), len1, a, 0);
             }
             Inst::Line { line, file, .. } => {
                 self.loc = srcloc(*file as u32, *line);
@@ -731,6 +965,8 @@ pub(crate) struct Uses {
     pub str_eq: bool,
     pub shell: bool,
     pub exit_on_failure: bool,
+    /// Arrays: heap allocation and bounds checks.
+    pub alloc: bool,
 }
 
 impl Uses {
@@ -752,6 +988,11 @@ impl Uses {
                 Inst::StrEq { .. } => u.str_eq = true,
                 Inst::Shell { .. } => u.shell = true,
                 Inst::ExitOnFailure { .. } => u.exit_on_failure = true,
+                Inst::ArrayNew { .. }
+                | Inst::ArrayFill { .. }
+                | Inst::ArrayGet { .. }
+                | Inst::ArraySet { .. }
+                | Inst::ArrayPush { .. } => u.alloc = true,
                 _ => {}
             }
         }
@@ -759,11 +1000,11 @@ impl Uses {
     }
 
     pub fn write_all(&self) -> bool {
-        self.write_str || self.write_i64 || self.div || self.rem || self.shell
+        self.write_str || self.write_i64 || self.div || self.rem || self.shell || self.alloc
     }
 
     pub fn exit(&self) -> bool {
-        self.div || self.rem || self.exit_on_failure
+        self.div || self.rem || self.exit_on_failure || self.alloc
     }
 }
 

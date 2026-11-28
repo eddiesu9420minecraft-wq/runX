@@ -31,6 +31,7 @@ use object::{RelocationEncoding, RelocationFlags, RelocationKind, SectionKind};
 use super::CompiledInfo;
 use crate::ir::IrType;
 use crate::target::{Arch, Os, Target};
+use crate::types::Elem;
 
 /// The source file a debug build describes.
 #[derive(Clone, Debug)]
@@ -355,10 +356,60 @@ fn dwarf(
         d.set(dw::DW_AT_type, AttributeValue::UnitRef(ty));
         d.set(dw::DW_AT_data_member_location, AttributeValue::Data1(off));
     }
+    // Arrays: a pointer to the header `struct "int[]" { len, cap, data }` where
+    // `data` points to the first element.
+    let mut arr_types = Vec::new();
+    for (e, name, elem_ty) in [
+        (Elem::Int, "int[]", t_int),
+        (Elem::Bool, "bool[]", t_bool),
+        (Elem::Str, "string[]", t_str),
+    ] {
+        let hdr = dwarf.unit.add(root, dw::DW_TAG_structure_type);
+        {
+            let d = dwarf.unit.get_mut(hdr);
+            d.set(
+                dw::DW_AT_name,
+                AttributeValue::String(name.as_bytes().to_vec()),
+            );
+            d.set(dw::DW_AT_byte_size, AttributeValue::Data1(24));
+        }
+        let elem_ptr = dwarf.unit.add(root, dw::DW_TAG_pointer_type);
+        {
+            let d = dwarf.unit.get_mut(elem_ptr);
+            d.set(dw::DW_AT_type, AttributeValue::UnitRef(elem_ty));
+            d.set(dw::DW_AT_byte_size, AttributeValue::Data1(8));
+        }
+        for (mname, ty, off) in [
+            ("len", t_int, 0u8),
+            ("cap", t_int, 8u8),
+            ("data", elem_ptr, 16u8),
+        ] {
+            let m = dwarf.unit.add(hdr, dw::DW_TAG_member);
+            let d = dwarf.unit.get_mut(m);
+            d.set(
+                dw::DW_AT_name,
+                AttributeValue::String(mname.as_bytes().to_vec()),
+            );
+            d.set(dw::DW_AT_type, AttributeValue::UnitRef(ty));
+            d.set(dw::DW_AT_data_member_location, AttributeValue::Data1(off));
+        }
+        let p = dwarf.unit.add(root, dw::DW_TAG_pointer_type);
+        {
+            let d = dwarf.unit.get_mut(p);
+            d.set(dw::DW_AT_type, AttributeValue::UnitRef(hdr));
+            d.set(dw::DW_AT_byte_size, AttributeValue::Data1(8));
+        }
+        arr_types.push((e, p));
+    }
     let type_of = |t: IrType| match t {
         IrType::I64 => t_int,
         IrType::Bool => t_bool,
         IrType::Str => t_str,
+        IrType::Arr(e) => arr_types
+            .iter()
+            .find(|(x, _)| *x == e)
+            .map(|(_, p)| *p)
+            .unwrap(),
     };
 
     for (k, g) in globals.iter().enumerate() {
@@ -617,14 +668,21 @@ fn subsection(out: &mut Vec<u8>, kind: u32, data: &[u8]) {
     }
 }
 
-/// The CodeView type of a runX type.
+/// The CodeView type of a runX type. Arrays: an `LF_POINTER` (0x1004, 0x1007,
+/// 0x100A) to `struct "int[]" { len, cap, data }` (see `codeview`).
 pub fn cv_type(t: IrType) -> u32 {
     match t {
         IrType::I64 => T_INT8,
         IrType::Bool => T_BOOL08,
         IrType::Str => T_STRING,
+        IrType::Arr(Elem::Int) => 0x1004,
+        IrType::Arr(Elem::Bool) => 0x1007,
+        IrType::Arr(Elem::Str) => 0x100A,
     }
 }
+
+const LF_POINTER: u16 = 0x1002;
+const T_64PVOID: u32 = 0x0603;
 
 fn codeview(
     obj: &mut Object<'static>,
@@ -675,6 +733,44 @@ fn codeview(
     u16le(&mut st, 16); // size
     cstr(&mut st, "string");
     type_record(&mut types, LF_STRUCTURE, &st); // 0x1001
+    // Array headers: field list, structure, pointer (3 records per element type).
+    for name in ["int[]", "bool[]", "string[]"] {
+        let first = 0x1002
+            + 3 * ["int[]", "bool[]", "string[]"]
+                .iter()
+                .position(|n| *n == name)
+                .unwrap() as u32;
+        let mut fields = Vec::new();
+        for (fname, ty, off) in [
+            ("len", T_INT8, 0u16),
+            ("cap", T_INT8, 8u16),
+            ("data", T_64PVOID, 16u16),
+        ] {
+            u16le(&mut fields, LF_MEMBER);
+            u16le(&mut fields, 3);
+            u32le(&mut fields, ty);
+            u16le(&mut fields, off);
+            cstr(&mut fields, fname);
+            while !fields.len().is_multiple_of(4) {
+                let left = 4 - fields.len() % 4;
+                fields.push(0xF0 + left as u8);
+            }
+        }
+        type_record(&mut types, LF_FIELDLIST, &fields); // first
+        let mut st = Vec::new();
+        u16le(&mut st, 3);
+        u16le(&mut st, 0);
+        u32le(&mut st, first);
+        u32le(&mut st, 0);
+        u32le(&mut st, 0);
+        u16le(&mut st, 24);
+        cstr(&mut st, name);
+        type_record(&mut types, LF_STRUCTURE, &st); // first + 1
+        let mut p = Vec::new();
+        u32le(&mut p, first + 1);
+        u32le(&mut p, 0x0c | (8 << 13)); // CV_PTR_64, size 8
+        type_record(&mut types, LF_POINTER, &p); // first + 2
+    }
 
     // .debug$S
     let mut syms_sub = Vec::new();

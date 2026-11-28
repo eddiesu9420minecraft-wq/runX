@@ -108,6 +108,13 @@ pub enum Stmt {
         op: Option<BinOp>,
         value: Expr,
     },
+    /// `<array>[<index>] = <expr>` or a compound assignment (`+=`, …)
+    IndexAssign {
+        target: Ident,
+        index: Expr,
+        op: Option<BinOp>,
+        value: Expr,
+    },
     /// `return` 或 `return <expr>`
     Return {
         value: Option<Expr>,
@@ -148,6 +155,7 @@ impl Stmt {
         match self {
             Stmt::VarDecl { ty, .. } => ty.span,
             Stmt::Assign { name, .. } => name.span,
+            Stmt::IndexAssign { target, .. } => target.span,
             Stmt::Return { span, .. }
             | Stmt::If { span, .. }
             | Stmt::While { span, .. }
@@ -242,6 +250,13 @@ pub enum ExprKind {
         library: Ident,
         function: Ident,
         args: Vec<Expr>,
+    },
+    /// `[a, b, c]`: a new array with these elements.
+    ArrayLit(Vec<Expr>),
+    /// `<array>[<index>]`
+    Index {
+        base: Box<Expr>,
+        index: Box<Expr>,
     },
     /// `<module>.<name>`: a constant or global variable of an imported module.
     Member {

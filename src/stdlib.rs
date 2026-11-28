@@ -4,7 +4,7 @@
 use crate::types::Type;
 
 /// 可以用 `--init using <名稱>` 載入的函式庫。
-pub const LIBRARIES: &[&str] = &["io", "string", "shell"];
+pub const LIBRARIES: &[&str] = &["io", "string", "shell", "array"];
 
 /// 保留給未來的函式庫名稱（目前不能載入）。
 /// `ui`：Rust 原生 UI Runtime（跨平台原生 GUI），介面草案見 `docs/ui-runtime.md`。
@@ -31,6 +31,12 @@ pub enum Builtin {
     StringLen,
     /// `shell(cmd)`：在執行期以系統命令處理器執行指令，等待結束並回傳結束碼。
     Shell,
+    /// `array.new(count, value)`: `count` copies of `value`.
+    ArrayNew,
+    /// `array.len(a)`: number of elements.
+    ArrayLen,
+    /// `array.push(a, value)`: append (the array grows).
+    ArrayPush,
 }
 
 /// 參數規格。
@@ -74,6 +80,7 @@ pub fn functions_of(library: &str) -> &'static [&'static str] {
     match library {
         "io" => &["print", "write"],
         "string" => &["len"],
+        "array" => &["new", "len", "push"],
         "shell" => &["shell"],
         _ => &[],
     }

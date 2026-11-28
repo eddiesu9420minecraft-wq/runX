@@ -64,6 +64,10 @@ pub enum TokenKind {
     DotDotEq,
     LParen,
     RParen,
+    /// `[`
+    LBracket,
+    /// `]`
+    RBracket,
     LBrace,
     RBrace,
     /// `->`
@@ -121,6 +125,8 @@ impl TokenKind {
             TokenKind::Star => "`*`".into(),
             TokenKind::Slash => "`/`".into(),
             TokenKind::LParen => "`(`".into(),
+            TokenKind::LBracket => "`[`".into(),
+            TokenKind::RBracket => "`]`".into(),
             TokenKind::RParen => "`)`".into(),
             TokenKind::LBrace => "`{`".into(),
             TokenKind::RBrace => "`}`".into(),
@@ -238,6 +244,8 @@ impl<'a> Lexer<'a> {
                         '*' => TokenKind::Star,
                         '/' => TokenKind::Slash,
                         '(' => TokenKind::LParen,
+                        '[' => TokenKind::LBracket,
+                        ']' => TokenKind::RBracket,
                         '{' => TokenKind::LBrace,
                         '}' => TokenKind::RBrace,
                         ')' => TokenKind::RParen,

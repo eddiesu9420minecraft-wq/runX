@@ -275,3 +275,78 @@ fn extern_errors() {
         "{o:?}"
     );
 }
+
+#[test]
+fn arrays_sort_push_and_reference_semantics() {
+    let d = dir("arrays");
+    write(
+        &d,
+        "main.rux",
+        "--init using io\n--init using string\n--init using array\n\nsort(int[] a) {\n    int n = array.len(a)\n    for i in 0..n {\n        for j in 0..n - 1 - i {\n            if a[j] > a[j + 1] {\n                int t = a[j]\n                a[j] = a[j + 1]\n                a[j + 1] = t\n            }\n        }\n    }\n}\n\nsquares(int n) -> int[] {\n    int[] out = array.new(0, 0)\n    for i in 1..=n {\n        array.push(out, i * i)\n    }\n    return out\n}\n\nnext() -> int {\n    calls += 1\n    return 0\n}\n\nint calls = 0\n\n--main\n    int[] xs = [5, -3, 9, 1, 7]\n    sort(xs)\n    for i in 0..array.len(xs) {\n        io.write(xs[i])\n        io.write(\" \")\n    }\n    io.print(\"\")\n    int[] alias = xs\n    alias[0] = 100\n    io.print(xs[0])\n    int[] sq = squares(1000)\n    io.print(array.len(sq))\n    io.print(sq[999])\n    string[] words = [\"a\", \"bé\"]\n    array.push(words, \"c\")\n    io.print(string.len(words[1]) + array.len(words))\n    bool[] seen = array.new(3, false)\n    seen[2] = !seen[2]\n    io.print(seen[2] && !seen[0])\n    int[] c = [10]\n    c[next()] += 5\n    io.print(c[0])\n    io.print(calls)\n--end\n",
+    );
+    assert_eq!(
+        build_run(&d),
+        "-3 1 5 7 9 \n100\n1000\n1000000\n6\ntrue\n15\n1\n"
+    );
+}
+
+#[test]
+fn array_runtime_errors() {
+    let d = dir("array-errors");
+    for (name, src, msg) in [
+        (
+            "oob",
+            "--init using array\n--main\n    int[] a = [1, 2]\n    int i = 2\n    int x = a[i]\n--end\n",
+            "index out of bounds",
+        ),
+        (
+            "neg",
+            "--init using array\n--main\n    int[] a = [1]\n    int i = -1\n    a[i] = 3\n--end\n",
+            "index out of bounds",
+        ),
+        (
+            "size",
+            "--init using array\n--main\n    int n = -5\n    int[] a = array.new(n, 0)\n--end\n",
+            "negative array size",
+        ),
+        (
+            "huge",
+            "--init using array\n--main\n    int[] a = array.new(1152921504606846976, 0)\n--end\n",
+            "out of memory",
+        ),
+    ] {
+        write(&d, &format!("{name}.rux"), src);
+        let o = runxc(&d, &[&format!("{name}.rux"), "--quiet"]);
+        assert!(o.status.success(), "{name}: {o:?}");
+        let r = Command::new(exe(&d, name)).output().unwrap();
+        assert_eq!(r.status.code(), Some(1), "{name}");
+        assert!(
+            String::from_utf8_lossy(&r.stderr).contains(msg),
+            "{name}: {r:?}"
+        );
+    }
+}
+
+#[test]
+fn array_compile_errors() {
+    let d = dir("array-compile-errors");
+    write(
+        &d,
+        "bad.rux",
+        "--init using io\n--init using array\n--main\n    int[] a = []\n    int[] b = [1, true]\n    int[] c = [1]\n    bool x = c == c\n    io.print(c)\n    int y = c[true]\n    int z = 5\n    int w = z[0]\n    array.push(c, \"s\")\n--end\n",
+    );
+    let codes: Vec<String> = errors(&d, "bad.rux").into_iter().map(|e| e.0).collect();
+    assert_eq!(
+        codes,
+        [
+            "E0237", "E0206", "E0211", "E0206", "E0206", "E0211", "E0206"
+        ]
+    );
+    write(
+        &d,
+        "nolib.rux",
+        "--main\n    int[] a = [1]\n    int n = array.len(a)\n--end\n",
+    );
+    let codes: Vec<String> = errors(&d, "nolib.rux").into_iter().map(|e| e.0).collect();
+    assert_eq!(codes, ["E0203"]);
+}

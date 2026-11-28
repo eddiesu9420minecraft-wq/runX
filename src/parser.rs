@@ -154,11 +154,27 @@ impl Parser {
         }
     }
 
-    /// `<type> <name> =` at the top level declares a global variable.
+    /// `<type> <name> =` (or `<type>[] <name> =`) at the top level declares a global.
     fn looks_like_global(&self) -> bool {
         matches!(self.peek(), TokenKind::Ident(_))
-            && matches!(self.peek_at(1), TokenKind::Ident(_))
-            && matches!(self.peek_at(2), TokenKind::Assign)
+            && ((matches!(self.peek_at(1), TokenKind::Ident(_))
+                && matches!(self.peek_at(2), TokenKind::Assign))
+                || (matches!(self.peek_at(1), TokenKind::LBracket)
+                    && matches!(self.peek_at(2), TokenKind::RBracket)
+                    && matches!(self.peek_at(3), TokenKind::Ident(_))
+                    && matches!(self.peek_at(4), TokenKind::Assign)))
+    }
+
+    /// A type name: `int`, or an array type `int[]`.
+    fn type_name(&mut self, expected: &str) -> PResult<Ident> {
+        let mut t = self.ident(expected)?;
+        if *self.peek() == TokenKind::LBracket && *self.peek_at(1) == TokenKind::RBracket {
+            self.bump();
+            let close = self.bump().span;
+            t.name.push_str("[]");
+            t.span = t.span.to(close);
+        }
+        Ok(t)
     }
 
     /// 目前這一行是否以 `{` 結尾（用來分辨函數宣告與一般呼叫）。
@@ -470,7 +486,7 @@ impl Parser {
         if constant {
             self.bump();
         }
-        let ty = self.ident("a type")?;
+        let ty = self.type_name("a type")?;
         let name = self.ident("a variable name")?;
         self.expect(TokenKind::Assign, "`=`")?;
         let value = self.expr()?;
@@ -499,7 +515,7 @@ impl Parser {
         let mut params = Vec::new();
         if *self.peek() != TokenKind::RParen {
             loop {
-                let ty = self.ident("a parameter type")?;
+                let ty = self.type_name("a parameter type")?;
                 let pname = self.ident("a parameter name")?;
                 params.push(Param { ty, name: pname });
                 if *self.peek() == TokenKind::Comma {
@@ -512,7 +528,7 @@ impl Parser {
         self.expect(TokenKind::RParen, "`)` or `,`")?;
         let ret = if *self.peek() == TokenKind::Arrow {
             self.bump();
-            Some(self.ident("a return type")?)
+            Some(self.type_name("a return type")?)
         } else {
             None
         };
@@ -533,7 +549,7 @@ impl Parser {
             self.bump();
             if *self.peek() != TokenKind::RParen {
                 loop {
-                    let ty = self.ident("a parameter type")?;
+                    let ty = self.type_name("a parameter type")?;
                     let pname = self.ident("a parameter name")?;
                     params.push(Param { ty, name: pname });
                     if *self.peek() == TokenKind::Comma {
@@ -547,7 +563,7 @@ impl Parser {
         }
         let ret = if *self.peek() == TokenKind::Arrow {
             self.bump();
-            Some(self.ident("a return type")?)
+            Some(self.type_name("a return type")?)
         } else {
             None
         };
@@ -689,7 +705,7 @@ impl Parser {
             }
             (TokenKind::Const, _) => {
                 self.bump();
-                let ty = self.ident("a type")?;
+                let ty = self.type_name("a type")?;
                 let name = self.ident("a constant name")?;
                 self.expect(TokenKind::Assign, "`=`")?;
                 let value = self.expr()?;
@@ -700,8 +716,22 @@ impl Parser {
                     constant: true,
                 }
             }
+            (TokenKind::Ident(_), TokenKind::LBracket)
+                if *self.peek_at(2) == TokenKind::RBracket =>
+            {
+                let ty = self.type_name("a type")?;
+                let name = self.ident("a variable name")?;
+                self.expect(TokenKind::Assign, "`=`")?;
+                let value = self.expr()?;
+                Stmt::VarDecl {
+                    ty,
+                    name,
+                    value,
+                    constant: false,
+                }
+            }
             (TokenKind::Ident(_), TokenKind::Ident(_)) => {
-                let ty = self.ident("a type")?;
+                let ty = self.type_name("a type")?;
                 let name = self.ident("a variable name")?;
                 self.expect(TokenKind::Assign, "`=`")?;
                 let value = self.expr()?;
@@ -722,7 +752,37 @@ impl Parser {
                     value,
                 }
             }
-            _ => Stmt::Expr(self.expr()?),
+            _ => {
+                let e = self.expr()?;
+                // `xs[i] = v` / `xs[i] += v`
+                let op = match self.peek() {
+                    TokenKind::Assign => Some(None),
+                    k => compound(k).map(Some),
+                };
+                match (e.kind, op) {
+                    (ExprKind::Index { base, index }, Some(op)) => {
+                        let ExprKind::Var(name) = base.kind else {
+                            return Err(Diagnostic::new(
+                                "E0101",
+                                "only an array variable can be assigned by index (`xs[i] = v`)",
+                                base.span,
+                            ));
+                        };
+                        self.bump();
+                        let value = self.expr()?;
+                        Stmt::IndexAssign {
+                            target: Ident {
+                                name,
+                                span: base.span,
+                            },
+                            index: *index,
+                            op,
+                            value,
+                        }
+                    }
+                    (kind, _) => Stmt::Expr(Expr { kind, span: e.span }),
+                }
+            }
         };
         if !matches!(self.peek(), TokenKind::End | TokenKind::RBrace) {
             self.end_of_line()?;
@@ -843,8 +903,47 @@ impl Parser {
         Ok((args, close))
     }
 
+    /// A primary expression followed by any number of `[index]`.
     fn primary(&mut self) -> PResult<Expr> {
+        let mut e = self.primary_base()?;
+        while *self.peek() == TokenKind::LBracket {
+            self.bump();
+            let index = self.expr()?;
+            let close = self.expect(TokenKind::RBracket, "`]`")?;
+            let span = e.span.to(close.span);
+            e = Expr {
+                kind: ExprKind::Index {
+                    base: Box::new(e),
+                    index: Box::new(index),
+                },
+                span,
+            };
+        }
+        Ok(e)
+    }
+
+    fn primary_base(&mut self) -> PResult<Expr> {
         let span = self.span();
+        if *self.peek() == TokenKind::LBracket {
+            // `[a, b, c]`
+            self.bump();
+            let mut items = Vec::new();
+            if *self.peek() != TokenKind::RBracket {
+                loop {
+                    items.push(self.expr()?);
+                    if *self.peek() == TokenKind::Comma {
+                        self.bump();
+                    } else {
+                        break;
+                    }
+                }
+            }
+            let close = self.expect(TokenKind::RBracket, "`]` or `,`")?;
+            return Ok(Expr {
+                kind: ExprKind::ArrayLit(items),
+                span: span.to(close.span),
+            });
+        }
         match self.peek().clone() {
             TokenKind::Int(v) => {
                 self.bump();
