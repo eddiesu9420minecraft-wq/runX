@@ -99,7 +99,13 @@ fn run_logs_are_well_formed_and_program_output_is_untouched() {
         build.contains("opt-level 2 (speed_and_size)"),
         "optimization level: {build}"
     );
-    let host = if cfg!(windows) { "Windows" } else { "Linux" };
+    let host = if cfg!(windows) {
+        "Windows"
+    } else if cfg!(target_os = "macos") {
+        "macOS"
+    } else {
+        "Linux"
+    };
     assert!(build.contains(host), "target platform: {build}");
     assert!(
         build.contains("x86_64") || build.contains("ARM64"),
