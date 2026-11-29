@@ -11,7 +11,10 @@ pub struct Ident {
 /// `--init using <library>`
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InitDirective {
+    /// Library name (`io`), or the module name (file stem) for `--init using "util.rux"`.
     pub library: Ident,
+    /// `--init using "<path>"`: a runX module file, relative to this file.
+    pub path: Option<String>,
     pub span: Span,
 }
 
@@ -22,6 +25,10 @@ pub struct Program {
     pub functions: Vec<FunctionDecl>,
     /// Module-level (global) variables, in source order.
     pub globals: Vec<GlobalDecl>,
+    /// `extern "<library>" <name>(<params>) -> <type>`: C functions.
+    pub externs: Vec<ExternDecl>,
+    /// `struct <Name> { <type> <field> … }`
+    pub structs: Vec<StructDecl>,
     /// 執行順序：單行 `--run` 指令與 `--main` 區塊的位置，依原始碼順序排列
     pub entry: Vec<EntryItem>,
     /// `--main` … `--end` 區塊（或已淘汰的 `--run` … `--end`）的陳述句
@@ -57,12 +64,35 @@ pub struct FunctionDecl {
     pub span: Span,
 }
 
+/// `struct <Name> { <type> <field> … }`: a record type (a reference, like arrays).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StructDecl {
+    pub name: Ident,
+    /// (type, field name) in declaration order.
+    pub fields: Vec<Param>,
+}
+
+/// `extern "<library or object file>" <name>(<params>) -> <type>`: a function with
+/// the C calling convention, implemented outside runX.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExternDecl {
+    /// `"kernel32"`, `"m"` (a library) or `"native/add.o"` (an object or archive file).
+    pub library: String,
+    pub library_span: Span,
+    /// The C symbol name (also the runX name).
+    pub name: Ident,
+    pub params: Vec<Param>,
+    pub ret: Option<Ident>,
+}
+
 /// `<type> <name> = <constant expression>` at the top level.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GlobalDecl {
     pub ty: Ident,
     pub name: Ident,
     pub value: Expr,
+    /// `const <type> <name> = <expr>`: a compile-time constant (no storage, read-only).
+    pub constant: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -78,11 +108,28 @@ pub enum Stmt {
         ty: Ident,
         name: Ident,
         value: Expr,
+        /// `const <type> <name> = <expr>`: cannot be reassigned.
+        constant: bool,
     },
     /// `<name> = <expr>`, or a compound assignment `<name> <op>= <expr>`
     Assign {
         name: Ident,
         /// `Some(op)` for `+=`, `-=`, `*=`, `/=`, `%=`
+        op: Option<BinOp>,
+        value: Expr,
+    },
+    /// `<variable>.<field> = <expr>` or a compound assignment
+    FieldAssign {
+        /// The struct value (`p` in `p.x = 1`, `p.pos` in `p.pos.x = 1`).
+        object: Expr,
+        field: Ident,
+        op: Option<BinOp>,
+        value: Expr,
+    },
+    /// `<array>[<index>] = <expr>` or a compound assignment (`+=`, …)
+    IndexAssign {
+        target: Ident,
+        index: Expr,
         op: Option<BinOp>,
         value: Expr,
     },
@@ -126,6 +173,8 @@ impl Stmt {
         match self {
             Stmt::VarDecl { ty, .. } => ty.span,
             Stmt::Assign { name, .. } => name.span,
+            Stmt::IndexAssign { target, .. } => target.span,
+            Stmt::FieldAssign { object, .. } => object.span,
             Stmt::Return { span, .. }
             | Stmt::If { span, .. }
             | Stmt::While { span, .. }
@@ -220,6 +269,23 @@ pub enum ExprKind {
         library: Ident,
         function: Ident,
         args: Vec<Expr>,
+    },
+    /// `[a, b, c]`: a new array with these elements.
+    ArrayLit(Vec<Expr>),
+    /// `<expr>.<field>` after another `.` or `[ ]` (e.g. `p.pos.x`, `ps[0].x`)
+    Field {
+        base: Box<Expr>,
+        field: Ident,
+    },
+    /// `<array>[<index>]`
+    Index {
+        base: Box<Expr>,
+        index: Box<Expr>,
+    },
+    /// `<module>.<name>`: a constant or global variable of an imported module.
+    Member {
+        base: Ident,
+        member: Ident,
     },
     /// 自訂函數或全域函式（如 `shell`）：`<function>(<args>)`
     FnCall {

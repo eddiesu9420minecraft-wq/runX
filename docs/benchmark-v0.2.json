@@ -1,0 +1,198 @@
+{
+  "host": {
+    "empty/release": {
+      "runs": 10,
+      "median_ms": 20.28,
+      "min_ms": 19.27,
+      "peak_memory_bytes": 5009408,
+      "size_bytes": 2560
+    },
+    "empty/debug": {
+      "runs": 10,
+      "median_ms": 20.79,
+      "min_ms": 18.96,
+      "peak_memory_bytes": 5013504,
+      "size_bytes": 3072
+    },
+    "fib/release": {
+      "runs": 10,
+      "median_ms": 72.24,
+      "min_ms": 70.13,
+      "peak_memory_bytes": 5033984,
+      "size_bytes": 3072
+    },
+    "fib/debug": {
+      "runs": 10,
+      "median_ms": 74.07,
+      "min_ms": 72.26,
+      "peak_memory_bytes": 5050368,
+      "size_bytes": 3584
+    },
+    "sort/release": {
+      "runs": 10,
+      "median_ms": 34.44,
+      "min_ms": 32.18,
+      "peak_memory_bytes": 5079040,
+      "size_bytes": 4608
+    },
+    "sort/debug": {
+      "runs": 10,
+      "median_ms": 59.37,
+      "min_ms": 56.61,
+      "peak_memory_bytes": 5099520,
+      "size_bytes": 5120
+    },
+    "strings/release": {
+      "runs": 10,
+      "median_ms": 153.62,
+      "min_ms": 149.28,
+      "peak_memory_bytes": 149954560,
+      "size_bytes": 4096
+    },
+    "strings/debug": {
+      "runs": 10,
+      "median_ms": 165.51,
+      "min_ms": 160.18,
+      "peak_memory_bytes": 149950464,
+      "size_bytes": 4608
+    },
+    "multifile/release": {
+      "runs": 10,
+      "median_ms": 42.99,
+      "min_ms": 40.22,
+      "peak_memory_bytes": 5029888,
+      "size_bytes": 4096
+    },
+    "multifile/debug": {
+      "runs": 10,
+      "median_ms": 49.51,
+      "min_ms": 47.03,
+      "peak_memory_bytes": 5042176,
+      "size_bytes": 4608
+    },
+    "empty/c-msvc-O2": {
+      "runs": 10,
+      "median_ms": 21.45,
+      "min_ms": 19.74,
+      "peak_memory_bytes": 5201920,
+      "size_bytes": 108032
+    },
+    "fib/c-msvc-O2": {
+      "runs": 10,
+      "median_ms": 51.29,
+      "min_ms": 50.28,
+      "peak_memory_bytes": 5210112,
+      "size_bytes": 140288
+    },
+    "sort/c-msvc-O2": {
+      "runs": 10,
+      "median_ms": 32.27,
+      "min_ms": 29.29,
+      "peak_memory_bytes": 5279744,
+      "size_bytes": 140800
+    }
+  },
+  "linux": {
+    "empty/release": {
+      "runs": 10,
+      "median_ms": 6.56,
+      "min_ms": 5.73,
+      "peak_memory_bytes": 401408,
+      "size_bytes": 992
+    },
+    "fib/release": {
+      "runs": 10,
+      "median_ms": 59.49,
+      "min_ms": 57.62,
+      "peak_memory_bytes": 401408,
+      "size_bytes": 1584
+    },
+    "sort/release": {
+      "runs": 10,
+      "median_ms": 20.49,
+      "min_ms": 19.01,
+      "peak_memory_bytes": 401408,
+      "size_bytes": 3432
+    },
+    "strings/release": {
+      "runs": 10,
+      "median_ms": 83.3,
+      "min_ms": 70.24,
+      "peak_memory_bytes": 95944704,
+      "size_bytes": 3224
+    },
+    "multifile/release": {
+      "runs": 10,
+      "median_ms": 29.68,
+      "min_ms": 27.53,
+      "peak_memory_bytes": 401408,
+      "size_bytes": 2224
+    }
+  },
+  "macos": {
+    "empty/release": {
+      "runs": 10,
+      "median_ms": 3.79,
+      "min_ms": 3.69,
+      "peak_memory_bytes": 1638400,
+      "size_bytes": 16888
+    },
+    "fib/release": {
+      "runs": 10,
+      "median_ms": 46.59,
+      "min_ms": 46.19,
+      "peak_memory_bytes": 1622016,
+      "size_bytes": 33568
+    },
+    "sort/release": {
+      "runs": 10,
+      "median_ms": 22.0,
+      "min_ms": 21.89,
+      "peak_memory_bytes": 1687552,
+      "size_bytes": 33784
+    },
+    "strings/release": {
+      "runs": 10,
+      "median_ms": 62.66,
+      "min_ms": 62.02,
+      "peak_memory_bytes": 98009088,
+      "size_bytes": 33832
+    },
+    "multifile/release": {
+      "runs": 10,
+      "median_ms": 26.03,
+      "min_ms": 25.65,
+      "peak_memory_bytes": 1622016,
+      "size_bytes": 50184
+    }
+  },
+  "compile_ms": {
+    "empty/release": 58.9,
+    "empty/debug": 63.3,
+    "fib/release": 62.1,
+    "fib/debug": 64.6,
+    "sort/release": 61.4,
+    "sort/debug": 64.9,
+    "strings/release": 60.6,
+    "strings/debug": 66.2,
+    "multifile/release": 61.4,
+    "multifile/debug": 63.2,
+    "empty/c-msvc-O2": 105.4,
+    "fib/c-msvc-O2": 108.7,
+    "sort/c-msvc-O2": 111.0,
+    "empty/release-x86_64-linux": 48.4,
+    "fib/release-x86_64-linux": 48.9,
+    "sort/release-x86_64-linux": 53.1,
+    "strings/release-x86_64-linux": 57.3,
+    "multifile/release-x86_64-linux": 53.5,
+    "empty/release-aarch64-macos-obj": 16.7,
+    "fib/release-aarch64-macos-obj": 16.4,
+    "sort/release-aarch64-macos-obj": 18.9,
+    "strings/release-aarch64-macos-obj": 16.5,
+    "multifile/release-aarch64-macos-obj": 19.5
+  },
+  "runxc": "D:/t/rx/release/runxc.exe",
+  "linux_system": "Linux 6.18.58.1-microsoft-standard-WSL2 x86_64",
+  "macos_system": "27.0.1, Apple M2",
+  "windows_system": "AMD Ryzen 7 7445HS w/ Radeon 740M Graphics     , Microsoft Windows NT 10.0.26200.0"
+}

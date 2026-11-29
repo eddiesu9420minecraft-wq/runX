@@ -22,11 +22,45 @@ pub fn link(
     target: Target,
     linker: Option<&str>,
 ) -> Result<LinkInfo, String> {
+    link_with(obj, exe, target, linker, false, &[])
+}
+
+/// The program database `link.exe /DEBUG` writes next to a Windows executable.
+pub fn pdb_path(exe: &Path) -> PathBuf {
+    exe.with_extension("pdb")
+}
+
+/// The debug-symbol bundle `dsymutil` writes next to a macOS executable.
+pub fn dsym_path(exe: &Path) -> PathBuf {
+    let mut name = exe.as_os_str().to_os_string();
+    name.push(".dSYM");
+    PathBuf::from(name)
+}
+
+/// Like [`link`]; with `debug`, keep the debug information: Windows writes a PDB
+/// (`/DEBUG:FULL /PDB:<exe>.pdb`), macOS runs `dsymutil` (the DWARF stays in the
+/// object file otherwise, which is deleted after linking), Linux keeps the DWARF
+/// sections in the executable.
+pub fn link_with(
+    obj: &Path,
+    exe: &Path,
+    target: Target,
+    linker: Option<&str>,
+    debug: bool,
+    extra: &[String],
+) -> Result<LinkInfo, String> {
     let mut cmd = match target.os {
         Os::Windows => windows_command(obj, exe, target, linker)?,
         Os::Linux => linux_command(obj, exe, target, linker)?,
         Os::MacOs => macos_command(obj, exe, target, linker)?,
     };
+    // `extern` libraries / object files (`foo.lib`, `-lm`, `native/add.o`).
+    cmd.args(extra);
+    if debug && target.os == Os::Windows {
+        cmd.arg("/DEBUG:FULL")
+            .arg(format!("/PDB:{}", pdb_path(exe).display()))
+            .arg("/INCREMENTAL:NO");
+    }
     let program = cmd.get_program().to_string_lossy().to_string();
     let info = LinkInfo {
         linker: Path::new(&program)
@@ -50,7 +84,33 @@ pub fn link(
             String::from_utf8_lossy(&output.stderr)
         ));
     }
+    if debug && target.os == Os::MacOs {
+        let out = Command::new("dsymutil")
+            .arg(exe)
+            .arg("-o")
+            .arg(dsym_path(exe))
+            .output()
+            .map_err(|e| format!("failed to run `dsymutil`: {e}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "`dsymutil` failed ({}):\n{}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr)
+            ));
+        }
+    }
     Ok(info)
+}
+
+/// The linker runxc would use for `target` (for `runxc doctor`).
+pub fn find_linker(target: Target, linker: Option<&str>) -> Result<String, String> {
+    let (obj, exe) = (Path::new("x.o"), Path::new("x"));
+    let cmd = match target.os {
+        Os::Windows => windows_command(obj, exe, target, linker)?,
+        Os::Linux => linux_command(obj, exe, target, linker)?,
+        Os::MacOs => macos_command(obj, exe, target, linker)?,
+    };
+    Ok(cmd.get_program().to_string_lossy().to_string())
 }
 
 /// Main-thread stack reserve of Windows executables, in bytes (8 MiB).

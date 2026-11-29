@@ -23,6 +23,12 @@ pub enum TokenKind {
     In,
     Break,
     Continue,
+    /// `const`
+    Const,
+    /// `extern`
+    Extern,
+    /// `struct`
+    Struct,
     True,
     False,
     Ident(String),
@@ -60,6 +66,10 @@ pub enum TokenKind {
     DotDotEq,
     LParen,
     RParen,
+    /// `[`
+    LBracket,
+    /// `]`
+    RBracket,
     LBrace,
     RBrace,
     /// `->`
@@ -88,6 +98,9 @@ impl TokenKind {
             TokenKind::In => "`in`".into(),
             TokenKind::Break => "`break`".into(),
             TokenKind::Continue => "`continue`".into(),
+            TokenKind::Const => "`const`".into(),
+            TokenKind::Extern => "`extern`".into(),
+            TokenKind::Struct => "`struct`".into(),
             TokenKind::True => "`true`".into(),
             TokenKind::False => "`false`".into(),
             TokenKind::Percent => "`%`".into(),
@@ -115,6 +128,8 @@ impl TokenKind {
             TokenKind::Star => "`*`".into(),
             TokenKind::Slash => "`/`".into(),
             TokenKind::LParen => "`(`".into(),
+            TokenKind::LBracket => "`[`".into(),
+            TokenKind::RBracket => "`]`".into(),
             TokenKind::RParen => "`)`".into(),
             TokenKind::LBrace => "`{`".into(),
             TokenKind::RBrace => "`}`".into(),
@@ -215,6 +230,9 @@ impl<'a> Lexer<'a> {
                         "in" => TokenKind::In,
                         "break" => TokenKind::Break,
                         "continue" => TokenKind::Continue,
+                        "const" => TokenKind::Const,
+                        "extern" => TokenKind::Extern,
+                        "struct" => TokenKind::Struct,
                         "true" => TokenKind::True,
                         "false" => TokenKind::False,
                         _ => TokenKind::Ident(word),
@@ -230,6 +248,8 @@ impl<'a> Lexer<'a> {
                         '*' => TokenKind::Star,
                         '/' => TokenKind::Slash,
                         '(' => TokenKind::LParen,
+                        '[' => TokenKind::LBracket,
+                        ']' => TokenKind::RBracket,
                         '{' => TokenKind::LBrace,
                         '}' => TokenKind::RBrace,
                         ')' => TokenKind::RParen,
@@ -445,6 +465,27 @@ impl<'a> Lexer<'a> {
 
 /// 將原始碼轉為 Token 序列；有錯誤時回傳全部錯誤。
 pub fn lex(source: &str) -> Result<Vec<Token>, Vec<Diagnostic>> {
+    lex_file(source, 0)
+}
+
+/// Like [`lex`], for source file number `file` (stored in every span).
+pub fn lex_file(source: &str, file: u16) -> Result<Vec<Token>, Vec<Diagnostic>> {
+    lex_inner(source)
+        .map_err(|mut errs| {
+            for e in &mut errs {
+                e.span.file = file;
+            }
+            errs
+        })
+        .map(|mut toks| {
+            for t in &mut toks {
+                t.span.file = file;
+            }
+            toks
+        })
+}
+
+fn lex_inner(source: &str) -> Result<Vec<Token>, Vec<Diagnostic>> {
     let source = source.strip_prefix('\u{feff}').unwrap_or(source);
     let lexer = Lexer {
         chars: source.chars().peekable(),

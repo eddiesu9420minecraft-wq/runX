@@ -3,6 +3,8 @@
 //! All compiler output (logs and diagnostics) goes to stderr through [`runx::log`];
 //! stdout is reserved for program output, `--emit ir` and `check --message-format json`.
 
+mod cli_tools;
+
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
@@ -24,7 +26,7 @@ enum Emit {
 }
 
 /// Why a command failed.
-enum Failure {
+pub(crate) enum Failure {
     /// Print this message as an ERROR log line.
     Msg(String),
     /// Already reported (e.g. compiler diagnostics + summary).
@@ -44,7 +46,7 @@ impl From<&str> for Failure {
 }
 
 /// Success carries the exit code runxc should return.
-type CmdResult = Result<i32, Failure>;
+pub(crate) type CmdResult = Result<i32, Failure>;
 
 fn help() -> String {
     format!(
@@ -60,6 +62,14 @@ USAGE:
     runxc clean                       Remove build artifacts created by runxc
     runxc check [FILE.rux] [--message-format json]
                                       Report errors without generating code
+    runxc fmt [FILE.rux...] [--check] [--stdin]
+                                      Format source files (default: the whole project)
+    runxc test [FILTER] [--profile debug|release] [--message-format json]
+                                      Build and run tests/*.rux (expected output in .out / .code)
+    runxc doctor [--message-format json]
+                                      Check the linker, debugger and project on this machine
+    runxc lsp [--stdio]               Language Server Protocol server (for editors)
+    runxc dap                         Debug Adapter Protocol server (for editors)
 
 OPTIONS:
     -o, --output <PATH>     Output path (single-file mode; default: next to the input)
@@ -68,6 +78,11 @@ OPTIONS:
         --linker <PROGRAM>  Linker to use (link.exe, lld-link, ld.lld, rust-lld, cc, ...)
     -O <LEVEL>              Optimization level 0, 1 or 2 (Cranelift none / speed / speed_and_size)
         --no-run            build: compile only, even if auto_run = true
+        --profile <NAME>    build / run / test: debug (opt 0 + PDB/DWARF, build/debug/) or release
+        --release           Same as --profile release (the default for build and run)
+    -g                      Single file: generate debug information (PDB / DWARF)
+        --message-format json
+                            check / build / test / fmt / doctor: machine-readable output on stdout
 
 LOGGING:
         --verbose           Show every compilation stage
@@ -93,7 +108,7 @@ EXAMPLES:
 
 /// Parsed command-line options.
 #[derive(Default)]
-struct Opts {
+pub(crate) struct Opts {
     positional: Vec<String>,
     output: Option<PathBuf>,
     target: Option<Target>,
@@ -102,6 +117,25 @@ struct Opts {
     opt: Option<u8>,
     no_run: bool,
     json: bool,
+    /// `-g`: generate debug information (single-file mode).
+    debug_info: bool,
+    /// `--profile debug|release` / `--release`.
+    profile: Option<Profile>,
+    /// `fmt --check`
+    check: bool,
+    /// `fmt --stdin`
+    stdin: bool,
+    /// `lsp` / `dap`: `--stdio` (the only transport; accepted for editor compatibility).
+    stdio: bool,
+}
+
+/// Build profile of project mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Profile {
+    /// Opt-level 0, every local in a stack slot, PDB / DWARF; output in `build/debug/`.
+    Debug,
+    /// The `runx.toml` settings (the default).
+    Release,
 }
 
 fn parse_level(s: &str) -> Result<u8, String> {
@@ -139,6 +173,22 @@ fn parse_opts(args: &[String]) -> Result<Opts, String> {
             "-O" | "--opt-level" => o.opt = Some(parse_level(&value(arg)?)?),
             s if s.starts_with("-O") && s.len() == 3 => o.opt = Some(parse_level(&s[2..])?),
             "--no-run" => o.no_run = true,
+            "-g" => o.debug_info = true,
+            "--release" => o.profile = Some(Profile::Release),
+            "--profile" => {
+                o.profile = Some(match value(arg)?.as_str() {
+                    "debug" | "dev" => Profile::Debug,
+                    "release" => Profile::Release,
+                    other => {
+                        return Err(format!(
+                            "unknown profile `{other}` (expected debug or release)"
+                        ));
+                    }
+                })
+            }
+            "--check" => o.check = true,
+            "--stdin" => o.stdin = true,
+            "--stdio" => o.stdio = true,
             "--message-format" => match value(arg)?.as_str() {
                 "json" => o.json = true,
                 "human" => o.json = false,
@@ -181,16 +231,34 @@ fn init_logging(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn print_diagnostics(diags: &[Diagnostic], file: &str, source: &str) {
+fn print_diagnostics(diags: &[Diagnostic], file: &str, sources: &runx::modules::Sources) {
     for d in diags {
         log::raw(&format!(
             "{}\n",
-            d.render_styled(file, source, log::color_enabled())
+            sources.render(d, file, log::color_enabled())
         ));
     }
 }
 
-fn plural(n: usize, word: &str) -> String {
+/// Compile `src` (with text `source`) and the modules it imports.
+fn compile_at(
+    src: &Path,
+    source: &str,
+    debug: bool,
+) -> (
+    Result<runx::Compiled, Vec<Diagnostic>>,
+    runx::PhaseTimes,
+    runx::modules::Sources,
+) {
+    runx::compile_source_timed(
+        src,
+        source,
+        runx::CompileOptions { debug },
+        &runx::modules::read_disk,
+    )
+}
+
+pub(crate) fn plural(n: usize, word: &str) -> String {
     if n == 1 {
         format!("1 {word}")
     } else {
@@ -211,13 +279,14 @@ fn compile_file(
     src: &Path,
     target: Target,
     level: u8,
-) -> Result<(Vec<u8>, runx::ir::IrModule, Duration), Failure> {
+    debug_info: bool,
+) -> Result<(Vec<u8>, Vec<String>, Duration), Failure> {
     let opt = OptLevel::from_level(level).expect("validated optimization level");
     let source = std::fs::read_to_string(src)
         .map_err(|e| format!("cannot read `{}`: {e}", src.display()))?;
     let file = src.display().to_string();
     let started = Instant::now();
-    let (result, times) = runx::compile_timed(&source);
+    let (result, times, sources) = compile_at(src, &source, debug_info);
     let ms = |d: Option<Duration>| d.map(log::duration).unwrap_or_else(|| "-".into());
     vlog!(
         Build,
@@ -234,7 +303,7 @@ fn compile_file(
     let compiled = match result {
         Ok(c) => c,
         Err(diags) => {
-            print_diagnostics(&diags, &file, &source);
+            print_diagnostics(&diags, &file, &sources);
             let errors = diags.iter().filter(|d| d.is_error()).count();
             error!(
                 "Could not compile `{file}` due to {}",
@@ -260,14 +329,37 @@ fn compile_file(
         }
     }
     if !compiled.warnings.is_empty() {
-        print_diagnostics(&compiled.warnings, &file, &source);
+        print_diagnostics(&compiled.warnings, &file, &sources);
         warn!(
             "`{file}` generated {}",
             plural(compiled.warnings.len(), "warning")
         );
     }
     let cg_start = Instant::now();
-    let object = codegen::compile_object(&ir, target, opt)?;
+    let debug_src = if debug_info {
+        Some(codegen::debuginfo::DebugSource {
+            files: sources
+                .files
+                .iter()
+                .map(|(p, t)| (p.clone(), t.as_bytes().to_vec()))
+                .collect(),
+            comp_dir: current_dir()?,
+        })
+    } else {
+        None
+    };
+    let object = codegen::compile_object_with(&ir, target, opt, debug_src.as_ref())?;
+    if debug_info {
+        vlog!(
+            Build,
+            "Debug information: {}",
+            if target.os == runx::target::Os::Windows {
+                "CodeView (PDB)"
+            } else {
+                "DWARF 4"
+            }
+        );
+    }
     vlog!(
         Build,
         "Generated {} object code for {} in {}",
@@ -275,7 +367,43 @@ fn compile_file(
         target.arch_name(),
         log::duration(cg_start.elapsed())
     );
-    Ok((object, ir, started.elapsed()))
+    // `extern` libraries and object files for the linker.
+    let mut link_inputs: Vec<String> = Vec::new();
+    for f in &ir.functions {
+        let Some(x) = &f.external else { continue };
+        let lib = x.library.trim();
+        let is_file = [".o", ".obj", ".a", ".lib"]
+            .iter()
+            .any(|e| lib.ends_with(e));
+        let input = if is_file {
+            let base = sources
+                .path(x.file)
+                .and_then(|p| p.parent())
+                .map(Path::to_path_buf)
+                .unwrap_or_default();
+            let p = base.join(lib);
+            if !p.is_file() {
+                return Err(format!(
+                    "`extern \"{lib}\"` (for `{}`): object file {} not found",
+                    x.symbol,
+                    p.display()
+                )
+                .into());
+            }
+            p.display().to_string()
+        } else {
+            match target.os {
+                runx::target::Os::Windows if lib.eq_ignore_ascii_case("kernel32") => continue,
+                runx::target::Os::Windows => format!("{lib}.lib"),
+                runx::target::Os::MacOs if lib == "c" || lib == "System" => continue,
+                _ => format!("-l{lib}"),
+            }
+        };
+        if !link_inputs.contains(&input) {
+            link_inputs.push(input);
+        }
+    }
+    Ok((object, link_inputs, started.elapsed()))
 }
 
 fn temp_object(target: Target) -> PathBuf {
@@ -296,13 +424,15 @@ fn link_and_verify(
     exe: &Path,
     target: Target,
     linker: Option<&str>,
+    debug_info: bool,
+    extra: &[String],
 ) -> Result<(String, Duration), Failure> {
     let obj_path = temp_object(target);
     std::fs::write(&obj_path, object)
         .map_err(|e| format!("cannot write temporary object file: {e}"))?;
     debug!("Temporary object file: {}", obj_path.display());
     let start = Instant::now();
-    let result = linker::link(&obj_path, exe, target, linker);
+    let result = linker::link_with(&obj_path, exe, target, linker, debug_info, extra);
     let link_time = start.elapsed();
     let _ = std::fs::remove_file(&obj_path);
     let info = result?;
@@ -328,7 +458,7 @@ fn link_and_verify(
 }
 
 /// Display a path relative to the current directory when it is inside it.
-fn shown(p: &Path) -> String {
+pub(crate) fn shown(p: &Path) -> String {
     std::env::current_dir()
         .ok()
         .and_then(|cwd| p.strip_prefix(&cwd).ok().map(|r| r.display().to_string()))
@@ -365,7 +495,13 @@ fn cmd_single(o: Opts) -> CmdResult {
         Some(t) => t,
         None => Target::host().ok_or("cannot detect the host platform; pass `--target`")?,
     };
-    let level = o.opt.unwrap_or(1);
+    if o.profile.is_some() {
+        return Err(
+            "`--profile` / `--release` are for project mode; use `-g` and `-O` for a single file"
+                .into(),
+        );
+    }
+    let level = o.opt.unwrap_or(if o.debug_info { 0 } else { 1 });
     let opt = OptLevel::from_level(level).unwrap();
     let emit = o.emit.unwrap_or(Emit::Exe);
 
@@ -373,10 +509,11 @@ fn cmd_single(o: Opts) -> CmdResult {
         let source = std::fs::read_to_string(&input)
             .map_err(|e| format!("cannot read `{}`: {e}", input.display()))?;
         let file = input.display().to_string();
-        let c = match runx::compile(&source) {
+        let (c, _, sources) = compile_at(&input, &source, false);
+        let c = match c {
             Ok(c) => c,
             Err(d) => {
-                print_diagnostics(&d, &file, &source);
+                print_diagnostics(&d, &file, &sources);
                 let n = d.iter().filter(|d| d.is_error()).count();
                 error!(
                     "Could not compile `{file}` due to {}",
@@ -385,7 +522,7 @@ fn cmd_single(o: Opts) -> CmdResult {
                 return Err(Failure::Reported);
             }
         };
-        print_diagnostics(&c.warnings, &file, &source);
+        print_diagnostics(&c.warnings, &file, &sources);
         match &o.output {
             Some(p) => {
                 std::fs::write(p, c.ir.to_string())
@@ -404,7 +541,7 @@ fn cmd_single(o: Opts) -> CmdResult {
         target_label(target),
         opt_label(opt, level)
     );
-    let (object, _, compile_time) = compile_file(&input, target, level)?;
+    let (object, extra, compile_time) = compile_file(&input, target, level, o.debug_info)?;
     let stem = input
         .file_stem()
         .unwrap_or_default()
@@ -428,7 +565,14 @@ fn cmd_single(o: Opts) -> CmdResult {
     let exe = o
         .output
         .unwrap_or_else(|| input.with_file_name(format!("{stem}{}", target.exe_suffix())));
-    let (hash, link_time) = link_and_verify(object, &exe, target, o.linker.as_deref())?;
+    let (hash, link_time) = link_and_verify(
+        object,
+        &exe,
+        target,
+        o.linker.as_deref(),
+        o.debug_info,
+        &extra,
+    )?;
     ok!(
         "Built {}: {}, {} total (compile {}, link {})",
         shown(&exe),
@@ -443,7 +587,7 @@ fn cmd_single(o: Opts) -> CmdResult {
 
 // ───────────── project mode ─────────────
 
-fn current_dir() -> Result<PathBuf, String> {
+pub(crate) fn current_dir() -> Result<PathBuf, String> {
     std::env::current_dir().map_err(|e| format!("cannot determine the current directory: {e}"))
 }
 
@@ -532,9 +676,24 @@ fn cmd_build(o: Opts, force_run: bool) -> CmdResult {
     if force_run && o.no_run {
         return Err("`runxc run` cannot be combined with `--no-run`".into());
     }
+    if force_run && o.json {
+        return Err(
+            "`--message-format json` is for `runxc build` (which then never runs the program)"
+                .into(),
+        );
+    }
+    if o.debug_info {
+        return Err("use `--profile debug` in project mode (`-g` is for a single file)".into());
+    }
     let mut p = load_project()?;
     if let Some(t) = o.target {
         p.target = t;
+    }
+    let profile = o.profile.unwrap_or(Profile::Release);
+    let debug_info = profile == Profile::Debug;
+    if debug_info {
+        p.opt_level = 0;
+        p.output = p.debug_output();
     }
     if let Some(level) = o.opt {
         p.opt_level = level;
@@ -542,22 +701,55 @@ fn cmd_build(o: Opts, force_run: bool) -> CmdResult {
 
     let started = Instant::now();
     build!(
-        "Compiling {} v{} ({}) for {}, {}",
+        "Compiling {} v{} ({}) for {}, {}{}",
         p.name,
         p.version,
         shown(&p.entry),
         target_label(p.target),
-        opt_label(p.opt(), p.opt_level)
+        opt_label(p.opt(), p.opt_level),
+        if debug_info { ", debug profile" } else { "" }
     );
+    let profile_name = if debug_info { "debug" } else { "release" };
+    // `--message-format json`: one JSON object on stdout; the program is not run.
+    let json_fail = |f: Failure| -> Failure {
+        if o.json {
+            let error = match &f {
+                Failure::Msg(m) => json_escape(m),
+                Failure::Reported => "null".into(),
+            };
+            println!(
+                "{{\"success\":false,\"profile\":\"{profile_name}\",\"error\":{error},\"diagnostics\":[{}]}}",
+                diagnostics_json(&p.entry).join(",")
+            );
+        }
+        f
+    };
     // On a compile error we stop here: an old executable is never run.
-    let (object, _, compile_time) = compile_file(&p.entry, p.target, p.opt_level)?;
+    let (object, extra, compile_time) =
+        compile_file(&p.entry, p.target, p.opt_level, debug_info).map_err(json_fail)?;
     if let Some(dir) = p.output.parent() {
         std::fs::create_dir_all(dir)
-            .map_err(|e| format!("cannot create `{}`: {e}", dir.display()))?;
+            .map_err(|e| json_fail(format!("cannot create `{}`: {e}", dir.display()).into()))?;
     }
-    let (hash, link_time) = link_and_verify(object, &p.output, p.target, o.linker.as_deref())?;
+    let (hash, link_time) = link_and_verify(
+        object,
+        &p.output,
+        p.target,
+        o.linker.as_deref(),
+        debug_info,
+        &extra,
+    )
+    .map_err(json_fail)?;
     artifact::write_record(&p.output, &hash)
         .map_err(|e| format!("cannot write the SHA-256 record: {e}"))?;
+    let pdb = linker::pdb_path(&p.output);
+    if debug_info && p.target.os == runx::target::Os::Windows && pdb.is_file() {
+        let bytes =
+            std::fs::read(&pdb).map_err(|e| format!("cannot read `{}`: {e}", pdb.display()))?;
+        artifact::write_record(&pdb, &artifact::sha256_hex(&bytes))
+            .map_err(|e| format!("cannot write the SHA-256 record: {e}"))?;
+        vlog!(Info, "Debug symbols: {} ({})", shown(&pdb), file_size(&pdb));
+    }
     ok!(
         "Built {}: {}, {} total (compile {}, link {})",
         shown(&p.output),
@@ -571,6 +763,28 @@ fn cmd_build(o: Opts, force_run: bool) -> CmdResult {
         "SHA-256 {hash} (recorded in {})",
         artifact::record_path(&p.output).display()
     );
+    if o.json {
+        let size = std::fs::metadata(&p.output).map(|m| m.len()).unwrap_or(0);
+        let symbols = if !debug_info {
+            "null".to_string()
+        } else if p.target.os == runx::target::Os::Windows {
+            json_escape(&pdb.display().to_string())
+        } else if p.target.os == runx::target::Os::MacOs {
+            json_escape(&linker::dsym_path(&p.output).display().to_string())
+        } else {
+            json_escape(&p.output.display().to_string())
+        };
+        println!(
+            "{{\"success\":true,\"profile\":\"{profile_name}\",\"target\":\"{}\",\"artifact\":{},\"debugSymbols\":{symbols},\"size\":{size},\"sha256\":\"{hash}\",\"compileMs\":{:.3},\"linkMs\":{:.3},\"totalMs\":{:.3},\"diagnostics\":[{}]}}",
+            p.target,
+            json_escape(&p.output.display().to_string()),
+            compile_time.as_secs_f64() * 1000.0,
+            link_time.as_secs_f64() * 1000.0,
+            started.elapsed().as_secs_f64() * 1000.0,
+            diagnostics_json(&p.entry).join(",")
+        );
+        return Ok(0);
+    }
 
     let run_it = if force_run {
         true
@@ -621,21 +835,64 @@ fn cmd_clean(o: Opts) -> CmdResult {
         return Err("usage: runxc clean".into());
     }
     let p = load_project()?;
-    let exe = &p.output;
-    let record = artifact::record_path(exe);
     let root = std::fs::canonicalize(&p.root)
         .map_err(|e| format!("cannot resolve the project directory: {e}"))?;
+    let debug_exe = p.debug_output();
+    // Release output, debug output and its PDB: each is deleted only when it has a
+    // runxc SHA-256 record and still matches it.
+    let candidates = [
+        p.output.clone(),
+        debug_exe.clone(),
+        linker::pdb_path(&debug_exe),
+    ];
+    let mut removed = Vec::new();
+    let mut any = false;
+    for exe in &candidates {
+        if artifact::read_record(exe).is_some() {
+            any = true;
+            removed.extend(clean_one(&root, exe)?);
+        }
+    }
+    // dsymutil's bundle: only when it holds DWARF for the executable just removed.
+    let dsym = linker::dsym_path(&debug_exe);
+    let dsym_dwarf = dsym
+        .join("Contents")
+        .join("Resources")
+        .join("DWARF")
+        .join(debug_exe.file_name().unwrap_or_default());
+    if !debug_exe.exists() && dsym_dwarf.is_file() && std::fs::remove_dir_all(&dsym).is_ok() {
+        removed.push(dsym.display().to_string());
+        // build/debug can be empty only now.
+        if let Some(dir) = debug_exe.parent()
+            && dir.starts_with(&p.root)
+            && std::fs::remove_dir(dir).is_ok()
+        {
+            removed.push(dir.display().to_string());
+        }
+    }
+    if !any {
+        info!(
+            "Nothing to clean (no runxc build record at {})",
+            artifact::record_path(&p.output).display()
+        );
+        return Ok(0);
+    }
+    for r in &removed {
+        ok!("Removed {r}");
+    }
+    Ok(0)
+}
+
+/// Delete one recorded build artifact (and its record); returns what was removed.
+fn clean_one(root: &Path, exe: &Path) -> Result<Vec<String>, Failure> {
+    let record = artifact::record_path(exe);
     let inside = |path: &Path| {
         path.parent()
             .and_then(|d| std::fs::canonicalize(d).ok())
-            .is_some_and(|d| d.starts_with(&root))
+            .is_some_and(|d| d.starts_with(root))
     };
     let Some((hash, name)) = artifact::read_record(exe) else {
-        info!(
-            "Nothing to clean (no runxc build record at {})",
-            record.display()
-        );
-        return Ok(0);
+        return Ok(Vec::new());
     };
     if !inside(exe) {
         return Err(format!(
@@ -678,14 +935,59 @@ fn cmd_clean(o: Opts) -> CmdResult {
             removed.push(dir.display().to_string());
         }
     }
-    for r in &removed {
-        ok!("Removed {r}");
-    }
-    Ok(0)
+    Ok(removed)
 }
 
-fn json_escape(s: &str) -> String {
+pub(crate) fn json_escape(s: &str) -> String {
     serde_json::to_string(s).unwrap()
+}
+
+/// One diagnostic in the `--message-format json` shape (shared by check / build / test).
+/// `file` is the entry file; diagnostics in modules name their own file.
+fn diag_json(file: &str, sources: &runx::modules::Sources, d: &Diagnostic) -> String {
+    let path;
+    let file = if d.span.file == 0 {
+        file
+    } else {
+        path = sources
+            .path(d.span.file)
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
+        &path
+    };
+    format!(
+        "{{\"file\":{},\"severity\":\"{}\",\"code\":\"{}\",\"message\":{},\"help\":{},\"line\":{},\"column\":{},\"length\":{}}}",
+        json_escape(file),
+        d.level(),
+        d.code,
+        json_escape(&d.message),
+        d.help
+            .as_deref()
+            .map(json_escape)
+            .unwrap_or_else(|| "null".into()),
+        d.span.line,
+        d.span.col,
+        d.span.len
+    )
+}
+
+/// The diagnostics of a file that failed to compile, as JSON items.
+fn diagnostics_json(src: &Path) -> Vec<String> {
+    let file = src.display().to_string();
+    match std::fs::read_to_string(src) {
+        Ok(source) => {
+            let (r, _, sources) = compile_at(src, &source, false);
+            match r {
+                Ok(c) => c
+                    .warnings
+                    .iter()
+                    .map(|d| diag_json(&file, &sources, d))
+                    .collect(),
+                Err(d) => d.iter().map(|d| diag_json(&file, &sources, d)).collect(),
+            }
+        }
+        Err(_) => Vec::new(),
+    }
 }
 
 fn cmd_check(o: Opts) -> CmdResult {
@@ -709,34 +1011,20 @@ fn cmd_check(o: Opts) -> CmdResult {
     let source = std::fs::read_to_string(&src)
         .map_err(|e| format!("cannot read `{}`: {e}", src.display()))?;
     let file = src.display().to_string();
-    let (diags, ok) = match runx::compile(&source) {
+    let (r, _, sources) = compile_at(&src, &source, false);
+    let (diags, ok) = match r {
         Ok(c) => (c.warnings, true),
         Err(d) => (d, false),
     };
     if o.json {
         let items: Vec<String> = diags
             .iter()
-            .map(|d| {
-                format!(
-                    "{{\"file\":{},\"severity\":\"{}\",\"code\":\"{}\",\"message\":{},\"help\":{},\"line\":{},\"column\":{},\"length\":{}}}",
-                    json_escape(&file),
-                    d.level(),
-                    d.code,
-                    json_escape(&d.message),
-                    d.help
-                        .as_deref()
-                        .map(json_escape)
-                        .unwrap_or_else(|| "null".into()),
-                    d.span.line,
-                    d.span.col,
-                    d.span.len
-                )
-            })
+            .map(|d| diag_json(&file, &sources, d))
             .collect();
         println!("{{\"diagnostics\":[{}]}}", items.join(","));
         return Ok(if ok { 0 } else { 1 });
     }
-    print_diagnostics(&diags, &file, &source);
+    print_diagnostics(&diags, &file, &sources);
     if ok {
         ok!(
             "No errors in `{file}`{}",
@@ -758,6 +1046,21 @@ fn cmd_check(o: Opts) -> CmdResult {
 }
 
 fn main() -> ExitCode {
+    // The compiler (like rustc) runs on a thread with a large stack: deeply nested
+    // programs are rejected by the parser (E0112), but the checker, IR and the
+    // editor servers recurse over what is accepted. Only address space is reserved.
+    let worker = std::thread::Builder::new()
+        .name("runxc".into())
+        .stack_size(256 << 20)
+        .spawn(real_main)
+        .expect("cannot start the compiler thread");
+    match worker.join() {
+        Ok(code) => code,
+        Err(_) => ExitCode::from(101),
+    }
+}
+
+fn real_main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "-h" || a == "--help") {
         print!("{}", help());
@@ -767,12 +1070,20 @@ fn main() -> ExitCode {
         println!("runxc {VERSION} (runX v{VERSION}, backend: Cranelift)");
         return ExitCode::SUCCESS;
     }
+    // Protocol servers own stdin / stdout: no logging setup, no option parsing.
+    match args.first().map(String::as_str) {
+        Some("dap") => std::process::exit(runx::dap::run()),
+        Some("lsp") => std::process::exit(runx::lsp::run()),
+        _ => {}
+    }
     if let Err(e) = init_logging(&args) {
         error!("{e}");
         return ExitCode::from(2);
     }
     let (cmd, rest) = match args.first().map(String::as_str) {
-        Some(c @ ("new" | "init" | "build" | "run" | "clean" | "check")) => (c, &args[1..]),
+        Some(
+            c @ ("new" | "init" | "build" | "run" | "clean" | "check" | "fmt" | "test" | "doctor"),
+        ) => (c, &args[1..]),
         _ => ("", &args[..]),
     };
     let opts = match parse_opts(rest) {
@@ -795,6 +1106,9 @@ fn main() -> ExitCode {
         "run" => cmd_build(opts, true),
         "clean" => cmd_clean(opts),
         "check" => cmd_check(opts),
+        "fmt" => cli_tools::cmd_fmt(opts),
+        "test" => cli_tools::cmd_test(opts),
+        "doctor" => cli_tools::cmd_doctor(opts),
         _ if opts.positional.is_empty() => {
             error!("no input file (see `runxc --help`)");
             return ExitCode::from(2);

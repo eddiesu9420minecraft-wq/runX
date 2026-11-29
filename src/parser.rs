@@ -38,7 +38,15 @@ struct Parser {
     pos: usize,
     errors: Vec<Diagnostic>,
     warnings: Vec<Diagnostic>,
+    /// Current nesting of expressions and blocks (see [`MAX_NESTING`]).
+    depth: usize,
 }
+
+/// Deepest nesting of parentheses, unary operators and `{ }` blocks a program may
+/// use, and the most operators in one chain (`a + b + …`). Beyond these the
+/// compiler reports E0112 instead of exhausting its stack.
+const MAX_NESTING: usize = 256;
+const MAX_CHAIN: usize = 10_000;
 
 type PResult<T> = Result<T, Diagnostic>;
 
@@ -133,7 +141,12 @@ impl Parser {
                     ) {
                         return;
                     }
-                    if self.looks_like_global() {
+                    if self.looks_like_global()
+                        || matches!(
+                            self.peek(),
+                            TokenKind::Const | TokenKind::Extern | TokenKind::Struct
+                        )
+                    {
                         return;
                     }
                     // 函數宣告：IDENT 後面接 `(`、`->` 或 `{`
@@ -152,11 +165,27 @@ impl Parser {
         }
     }
 
-    /// `<type> <name> =` at the top level declares a global variable.
+    /// `<type> <name> =` (or `<type>[] <name> =`) at the top level declares a global.
     fn looks_like_global(&self) -> bool {
         matches!(self.peek(), TokenKind::Ident(_))
-            && matches!(self.peek_at(1), TokenKind::Ident(_))
-            && matches!(self.peek_at(2), TokenKind::Assign)
+            && ((matches!(self.peek_at(1), TokenKind::Ident(_))
+                && matches!(self.peek_at(2), TokenKind::Assign))
+                || (matches!(self.peek_at(1), TokenKind::LBracket)
+                    && matches!(self.peek_at(2), TokenKind::RBracket)
+                    && matches!(self.peek_at(3), TokenKind::Ident(_))
+                    && matches!(self.peek_at(4), TokenKind::Assign)))
+    }
+
+    /// A type name: `int`, or an array type `int[]`.
+    fn type_name(&mut self, expected: &str) -> PResult<Ident> {
+        let mut t = self.ident(expected)?;
+        if *self.peek() == TokenKind::LBracket && *self.peek_at(1) == TokenKind::RBracket {
+            self.bump();
+            let close = self.bump().span;
+            t.name.push_str("[]");
+            t.span = t.span.to(close);
+        }
+        Ok(t)
     }
 
     /// 目前這一行是否以 `{` 結尾（用來分辨函數宣告與一般呼叫）。
@@ -188,6 +217,8 @@ impl Parser {
             inits: Vec::new(),
             functions: Vec::new(),
             globals: Vec::new(),
+            externs: Vec::new(),
+            structs: Vec::new(),
             entry: Vec::new(),
             body: Vec::new(),
             warnings: Vec::new(),
@@ -221,6 +252,26 @@ impl Parser {
                     self.bump();
                     self.main_block(&mut program, &mut main_span, start, false);
                 }
+                TokenKind::Struct => {
+                    seen_item = true;
+                    match self.struct_decl() {
+                        Ok(d) => program.structs.push(d),
+                        Err(e) => {
+                            self.errors.push(e);
+                            self.recover_item();
+                        }
+                    }
+                }
+                TokenKind::Extern => {
+                    seen_item = true;
+                    match self.extern_decl() {
+                        Ok(e) => program.externs.push(e),
+                        Err(e) => {
+                            self.errors.push(e);
+                            self.recover_item();
+                        }
+                    }
+                }
                 TokenKind::Run => {
                     seen_item = true;
                     self.bump();
@@ -245,7 +296,9 @@ impl Parser {
                         }
                     }
                 }
-                TokenKind::Ident(_) if self.looks_like_global() => {
+                TokenKind::Const | TokenKind::Ident(_)
+                    if *self.peek() == TokenKind::Const || self.looks_like_global() =>
+                {
                     seen_item = true;
                     match self.global() {
                         Ok(g) => program.globals.push(g),
@@ -334,6 +387,23 @@ impl Parser {
 
     /// 解析陳述句直到 `--end` 或 `}`（會吃掉結尾符號）。
     fn block(&mut self, closer: Closer, start: Span, legacy: bool) -> Vec<Stmt> {
+        self.depth += 1;
+        let body = if self.depth > MAX_NESTING {
+            let e = self.too_deep();
+            self.errors.push(e);
+            // Skip to the end of the input: nothing inside can be trusted.
+            while *self.peek() != TokenKind::Eof {
+                self.bump();
+            }
+            Vec::new()
+        } else {
+            self.block_inner(closer, start, legacy)
+        };
+        self.depth -= 1;
+        body
+    }
+
+    fn block_inner(&mut self, closer: Closer, start: Span, legacy: bool) -> Vec<Stmt> {
         let mut body = Vec::new();
         loop {
             self.skip_newlines();
@@ -403,10 +473,32 @@ impl Parser {
     fn init(&mut self) -> PResult<InitDirective> {
         let start = self.bump().span; // --init
         self.expect(TokenKind::Using, "`using`")?;
-        let library = self.ident("a library name")?;
+        if let TokenKind::Str(path) = self.peek().clone() {
+            // `--init using "util.rux"`: a module, named after the file.
+            let pspan = self.bump().span;
+            let stem = std::path::Path::new(&path)
+                .file_stem()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_default();
+            let span = start.to(pspan);
+            self.end_of_line()?;
+            return Ok(InitDirective {
+                library: Ident {
+                    name: stem,
+                    span: pspan,
+                },
+                path: Some(path),
+                span,
+            });
+        }
+        let library = self.ident("a library name or a module file (\"util.rux\")")?;
         let span = start.to(library.span);
         self.end_of_line()?;
-        Ok(InitDirective { library, span })
+        Ok(InitDirective {
+            library,
+            path: None,
+            span,
+        })
     }
 
     /// `--run <函數>`、`--run <函數>(<參數>)`、`--run shell(<指令>)`
@@ -427,14 +519,102 @@ impl Parser {
         Ok(RunDirective { target, span })
     }
 
-    /// `<type> <name> = <expr>` at the top level.
+    /// `<type> <name> = <expr>` (or `const <type> <name> = <expr>`) at the top level.
     fn global(&mut self) -> PResult<GlobalDecl> {
-        let ty = self.ident("a type")?;
+        let constant = *self.peek() == TokenKind::Const;
+        if constant {
+            self.bump();
+        }
+        let ty = self.type_name("a type")?;
         let name = self.ident("a variable name")?;
         self.expect(TokenKind::Assign, "`=`")?;
         let value = self.expr()?;
         self.end_of_line()?;
-        Ok(GlobalDecl { ty, name, value })
+        Ok(GlobalDecl {
+            ty,
+            name,
+            value,
+            constant,
+        })
+    }
+
+    /// `struct <Name> {` NL (`<type> <field>` NL)* `}`
+    fn struct_decl(&mut self) -> PResult<StructDecl> {
+        self.bump(); // struct
+        let name = self.ident("a struct name")?;
+        self.expect(TokenKind::LBrace, "`{`")?;
+        let mut fields = Vec::new();
+        loop {
+            self.skip_newlines();
+            match self.peek() {
+                TokenKind::RBrace => {
+                    self.bump();
+                    break;
+                }
+                TokenKind::Eof => {
+                    return Err(Diagnostic::new(
+                        "E0109",
+                        "unclosed struct: missing `}`",
+                        name.span,
+                    ));
+                }
+                _ => {
+                    let ty = self.type_name("a field type")?;
+                    let fname = self.ident("a field name")?;
+                    fields.push(Param { ty, name: fname });
+                    if !matches!(self.peek(), TokenKind::RBrace) {
+                        self.end_of_line()?;
+                    }
+                }
+            }
+        }
+        if !matches!(self.peek(), TokenKind::Eof) {
+            self.end_of_line()?;
+        }
+        Ok(StructDecl { name, fields })
+    }
+
+    /// `extern "<library>" <name>(<params>) -> <type>`
+    fn extern_decl(&mut self) -> PResult<ExternDecl> {
+        self.bump(); // extern
+        let (library, library_span) = match self.peek().clone() {
+            TokenKind::Str(s) => (s, self.bump().span),
+            _ => {
+                return Err(self.unexpected("a library or object file name in quotes").with_help(
+                    "e.g. `extern \"kernel32\" GetTickCount64() -> int` or `extern \"native/add.o\" add(int a, int b) -> int`",
+                ));
+            }
+        };
+        let name = self.ident("a C function name")?;
+        self.expect(TokenKind::LParen, "`(`")?;
+        let mut params = Vec::new();
+        if *self.peek() != TokenKind::RParen {
+            loop {
+                let ty = self.type_name("a parameter type")?;
+                let pname = self.ident("a parameter name")?;
+                params.push(Param { ty, name: pname });
+                if *self.peek() == TokenKind::Comma {
+                    self.bump();
+                } else {
+                    break;
+                }
+            }
+        }
+        self.expect(TokenKind::RParen, "`)` or `,`")?;
+        let ret = if *self.peek() == TokenKind::Arrow {
+            self.bump();
+            Some(self.type_name("a return type")?)
+        } else {
+            None
+        };
+        self.end_of_line()?;
+        Ok(ExternDecl {
+            library,
+            library_span,
+            name,
+            params,
+            ret,
+        })
     }
 
     fn function(&mut self) -> PResult<FunctionDecl> {
@@ -444,7 +624,7 @@ impl Parser {
             self.bump();
             if *self.peek() != TokenKind::RParen {
                 loop {
-                    let ty = self.ident("a parameter type")?;
+                    let ty = self.type_name("a parameter type")?;
                     let pname = self.ident("a parameter name")?;
                     params.push(Param { ty, name: pname });
                     if *self.peek() == TokenKind::Comma {
@@ -458,7 +638,7 @@ impl Parser {
         }
         let ret = if *self.peek() == TokenKind::Arrow {
             self.bump();
-            Some(self.ident("a return type")?)
+            Some(self.type_name("a return type")?)
         } else {
             None
         };
@@ -598,12 +778,44 @@ impl Parser {
                 };
                 Stmt::Return { value, span }
             }
-            (TokenKind::Ident(_), TokenKind::Ident(_)) => {
-                let ty = self.ident("a type")?;
+            (TokenKind::Const, _) => {
+                self.bump();
+                let ty = self.type_name("a type")?;
+                let name = self.ident("a constant name")?;
+                self.expect(TokenKind::Assign, "`=`")?;
+                let value = self.expr()?;
+                Stmt::VarDecl {
+                    ty,
+                    name,
+                    value,
+                    constant: true,
+                }
+            }
+            (TokenKind::Ident(_), TokenKind::LBracket)
+                if *self.peek_at(2) == TokenKind::RBracket =>
+            {
+                let ty = self.type_name("a type")?;
                 let name = self.ident("a variable name")?;
                 self.expect(TokenKind::Assign, "`=`")?;
                 let value = self.expr()?;
-                Stmt::VarDecl { ty, name, value }
+                Stmt::VarDecl {
+                    ty,
+                    name,
+                    value,
+                    constant: false,
+                }
+            }
+            (TokenKind::Ident(_), TokenKind::Ident(_)) => {
+                let ty = self.type_name("a type")?;
+                let name = self.ident("a variable name")?;
+                self.expect(TokenKind::Assign, "`=`")?;
+                let value = self.expr()?;
+                Stmt::VarDecl {
+                    ty,
+                    name,
+                    value,
+                    constant: false,
+                }
             }
             (TokenKind::Ident(_), TokenKind::Assign) => {
                 let name = self.ident("a variable name")?;
@@ -615,7 +827,60 @@ impl Parser {
                     value,
                 }
             }
-            _ => Stmt::Expr(self.expr()?),
+            _ => {
+                let e = self.expr()?;
+                // `xs[i] = v` / `xs[i] += v`
+                let op = match self.peek() {
+                    TokenKind::Assign => Some(None),
+                    k => compound(k).map(Some),
+                };
+                match (e.kind, op) {
+                    (ExprKind::Member { base, member }, Some(op)) => {
+                        self.bump();
+                        let value = self.expr()?;
+                        Stmt::FieldAssign {
+                            object: Expr {
+                                span: base.span,
+                                kind: ExprKind::Var(base.name),
+                            },
+                            field: member,
+                            op,
+                            value,
+                        }
+                    }
+                    (ExprKind::Field { base, field }, Some(op)) => {
+                        self.bump();
+                        let value = self.expr()?;
+                        Stmt::FieldAssign {
+                            object: *base,
+                            field,
+                            op,
+                            value,
+                        }
+                    }
+                    (ExprKind::Index { base, index }, Some(op)) => {
+                        let ExprKind::Var(name) = base.kind else {
+                            return Err(Diagnostic::new(
+                                "E0101",
+                                "only an array variable can be assigned by index (`xs[i] = v`)",
+                                base.span,
+                            ));
+                        };
+                        self.bump();
+                        let value = self.expr()?;
+                        Stmt::IndexAssign {
+                            target: Ident {
+                                name,
+                                span: base.span,
+                            },
+                            index: *index,
+                            op,
+                            value,
+                        }
+                    }
+                    (kind, _) => Stmt::Expr(Expr { kind, span: e.span }),
+                }
+            }
         };
         if !matches!(self.peek(), TokenKind::End | TokenKind::RBrace) {
             self.end_of_line()?;
@@ -623,9 +888,43 @@ impl Parser {
         Ok(stmt)
     }
 
+    fn too_deep(&self) -> Diagnostic {
+        Diagnostic::new(
+            "E0112",
+            format!("nesting is too deep (more than {MAX_NESTING} levels)"),
+            self.span(),
+        )
+        .with_help("split the expression or block into functions or variables")
+    }
+
+    fn chain_too_long(&self) -> Diagnostic {
+        Diagnostic::new(
+            "E0112",
+            format!("expression is too long (more than {MAX_CHAIN} operators in a row)"),
+            self.span(),
+        )
+        .with_help("split it into several statements")
+    }
+
     fn expr(&mut self) -> PResult<Expr> {
+        self.depth += 1;
+        let r = if self.depth > MAX_NESTING {
+            Err(self.too_deep())
+        } else {
+            self.or_expr()
+        };
+        self.depth -= 1;
+        r
+    }
+
+    fn or_expr(&mut self) -> PResult<Expr> {
+        let mut n = 0;
         let mut lhs = self.and()?;
         while *self.peek() == TokenKind::OrOr {
+            n += 1;
+            if n > MAX_CHAIN {
+                return Err(self.chain_too_long());
+            }
             self.bump();
             let rhs = self.and()?;
             lhs = binary(BinOp::Or, lhs, rhs);
@@ -634,8 +933,13 @@ impl Parser {
     }
 
     fn and(&mut self) -> PResult<Expr> {
+        let mut n = 0;
         let mut lhs = self.comparison()?;
         while *self.peek() == TokenKind::AndAnd {
+            n += 1;
+            if n > MAX_CHAIN {
+                return Err(self.chain_too_long());
+            }
             self.bump();
             let rhs = self.comparison()?;
             lhs = binary(BinOp::And, lhs, rhs);
@@ -674,6 +978,7 @@ impl Parser {
     }
 
     fn sum(&mut self) -> PResult<Expr> {
+        let mut n = 0;
         let mut lhs = self.term()?;
         loop {
             let op = match self.peek() {
@@ -681,6 +986,10 @@ impl Parser {
                 TokenKind::Minus => BinOp::Sub,
                 _ => return Ok(lhs),
             };
+            n += 1;
+            if n > MAX_CHAIN {
+                return Err(self.chain_too_long());
+            }
             self.bump();
             let rhs = self.term()?;
             lhs = binary(op, lhs, rhs);
@@ -688,6 +997,7 @@ impl Parser {
     }
 
     fn term(&mut self) -> PResult<Expr> {
+        let mut n = 0;
         let mut lhs = self.unary()?;
         loop {
             let op = match self.peek() {
@@ -696,6 +1006,10 @@ impl Parser {
                 TokenKind::Percent => BinOp::Rem,
                 _ => return Ok(lhs),
             };
+            n += 1;
+            if n > MAX_CHAIN {
+                return Err(self.chain_too_long());
+            }
             self.bump();
             let rhs = self.unary()?;
             lhs = binary(op, lhs, rhs);
@@ -709,7 +1023,14 @@ impl Parser {
             _ => return self.primary(),
         };
         let start = self.bump().span;
-        let inner = Box::new(self.unary()?);
+        self.depth += 1;
+        let inner = if self.depth > MAX_NESTING {
+            Err(self.too_deep())
+        } else {
+            self.unary()
+        };
+        self.depth -= 1;
+        let inner = Box::new(inner?);
         let span = start.to(inner.span);
         let kind = if neg {
             ExprKind::Neg(inner)
@@ -736,8 +1057,63 @@ impl Parser {
         Ok((args, close))
     }
 
+    /// A primary expression followed by any number of `[index]`.
     fn primary(&mut self) -> PResult<Expr> {
+        let mut e = self.primary_base()?;
+        loop {
+            match self.peek() {
+                TokenKind::LBracket => {
+                    self.bump();
+                    let index = self.expr()?;
+                    let close = self.expect(TokenKind::RBracket, "`]`")?;
+                    let span = e.span.to(close.span);
+                    e = Expr {
+                        kind: ExprKind::Index {
+                            base: Box::new(e),
+                            index: Box::new(index),
+                        },
+                        span,
+                    };
+                }
+                TokenKind::Dot => {
+                    self.bump();
+                    let field = self.ident("a field name")?;
+                    let span = e.span.to(field.span);
+                    e = Expr {
+                        kind: ExprKind::Field {
+                            base: Box::new(e),
+                            field,
+                        },
+                        span,
+                    };
+                }
+                _ => return Ok(e),
+            }
+        }
+    }
+
+    fn primary_base(&mut self) -> PResult<Expr> {
         let span = self.span();
+        if *self.peek() == TokenKind::LBracket {
+            // `[a, b, c]`
+            self.bump();
+            let mut items = Vec::new();
+            if *self.peek() != TokenKind::RBracket {
+                loop {
+                    items.push(self.expr()?);
+                    if *self.peek() == TokenKind::Comma {
+                        self.bump();
+                    } else {
+                        break;
+                    }
+                }
+            }
+            let close = self.expect(TokenKind::RBracket, "`]` or `,`")?;
+            return Ok(Expr {
+                kind: ExprKind::ArrayLit(items),
+                span: span.to(close.span),
+            });
+        }
         match self.peek().clone() {
             TokenKind::Int(v) => {
                 self.bump();
@@ -768,6 +1144,16 @@ impl Parser {
                         self.bump();
                         let library = Ident { name, span };
                         let function = self.ident("a function name")?;
+                        if *self.peek() != TokenKind::LParen {
+                            let end = function.span;
+                            return Ok(Expr {
+                                kind: ExprKind::Member {
+                                    base: library,
+                                    member: function,
+                                },
+                                span: span.to(end),
+                            });
+                        }
                         let (args, close) = self.args()?;
                         Ok(Expr {
                             kind: ExprKind::Call {
@@ -818,6 +1204,19 @@ fn binary(op: BinOp, lhs: Expr, rhs: Expr) -> Expr {
     }
 }
 
+/// Parse with error recovery: the (possibly partial) program and every error.
+pub fn parse_partial(tokens: Vec<Token>) -> (Program, Vec<Diagnostic>) {
+    let mut p = Parser {
+        tokens,
+        pos: 0,
+        errors: Vec::new(),
+        warnings: Vec::new(),
+        depth: 0,
+    };
+    let program = p.program();
+    (program, p.errors)
+}
+
 /// 解析 Token 序列；有錯誤時回傳全部錯誤（警告保存在 `Program::warnings`）。
 pub fn parse(tokens: Vec<Token>) -> Result<Program, Vec<Diagnostic>> {
     let mut p = Parser {
@@ -825,6 +1224,7 @@ pub fn parse(tokens: Vec<Token>) -> Result<Program, Vec<Diagnostic>> {
         pos: 0,
         errors: Vec::new(),
         warnings: Vec::new(),
+        depth: 0,
     };
     let program = p.program();
     if p.errors.is_empty() {

@@ -12,11 +12,12 @@
 use std::collections::HashMap;
 
 use crate::ast::{
-    BinOp, EntryItem, Expr, ExprKind, FunctionDecl, GlobalDecl, Ident, Program, Stmt,
+    BinOp, EntryItem, Expr, ExprKind, ExternDecl, FunctionDecl, GlobalDecl, Ident, Program, Stmt,
+    StructDecl,
 };
 use crate::diagnostic::{Diagnostic, Span};
 use crate::stdlib::{self, Builtin, Param};
-use crate::types::Type;
+use crate::types::{Elem, Type};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Local {
@@ -40,8 +41,17 @@ pub struct TGlobal {
     pub init: Const,
 }
 
+/// A struct type: its fields in order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TStruct {
+    pub name: String,
+    pub fields: Vec<(String, Type)>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TypedProgram {
+    /// Struct types (index = `Type::Struct`).
+    pub structs: Vec<TStruct>,
     /// 自訂函數（索引即 `TExprKind::FnCall::func`）
     pub functions: Vec<TFunction>,
     /// 全域變數（索引即 `TExprKind::Global` / `Place::Global`）
@@ -61,6 +71,21 @@ pub struct TFunction {
     pub ret: Type,
     pub locals: Vec<Local>,
     pub body: Vec<TStmt>,
+    /// Source line of the declaration (for debug information).
+    pub line: u32,
+    /// `extern`: implemented outside runX (no body).
+    pub external: Option<ExternSym>,
+}
+
+/// A C function declared with `extern`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExternSym {
+    /// The symbol to link against.
+    pub symbol: String,
+    /// `"kernel32"`, `"m"`, or an object / archive path relative to `file`.
+    pub library: String,
+    /// The source file of the declaration (`Span::file`).
+    pub file: u16,
 }
 
 /// Where an assignment stores its value.
@@ -79,6 +104,20 @@ pub enum TStmt {
     },
     Assign {
         place: Place,
+        value: TExpr,
+    },
+    /// `object.field = value` / `op=` (the object is evaluated once)
+    FieldStore {
+        object: TExpr,
+        field: usize,
+        op: Option<BinOp>,
+        value: TExpr,
+    },
+    /// `array[index] = value`, or `array[index] op= value` (index evaluated once)
+    IndexStore {
+        array: TExpr,
+        index: TExpr,
+        op: Option<BinOp>,
         value: TExpr,
     },
     Expr(TExpr),
@@ -104,6 +143,130 @@ pub enum TStmt {
     },
     Break,
     Continue,
+    /// Source position of the next statement (only produced with
+    /// [`CheckOptions::lines`], for debug information).
+    Line {
+        line: u32,
+        col: u32,
+        file: u16,
+    },
+}
+
+/// One source file of a program: the file being compiled (unit 0) or a module
+/// loaded with `--init using "<file>.rux"`.
+#[derive(Clone, Debug)]
+pub struct Unit {
+    /// Module name (the file stem); "" for unit 0.
+    pub name: String,
+    pub program: Program,
+    /// `--init using "x.rux"` aliases of this unit → unit index.
+    pub imports: HashMap<String, usize>,
+}
+
+/// What kind of thing a name refers to (for editors: hover, go to definition, …).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SymKind {
+    Function,
+    Global,
+    /// A `const` (global or local).
+    Constant,
+    /// A `struct` type.
+    Struct,
+    Param,
+    Local,
+    /// A `for` loop variable (read-only).
+    LoopVar,
+    /// A standard library (`io`, `string`, `shell`).
+    Library,
+    /// A standard library function (`io.print`, `shell`).
+    Builtin,
+}
+
+/// A definition: user code (`span` is the name) or the standard library (`span` None).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SymDef {
+    pub name: String,
+    pub kind: SymKind,
+    pub span: Option<Span>,
+    /// Type (`int`) or signature (`add(int a, int b) -> int`).
+    pub detail: String,
+    /// Enclosing function name, `--main`, or "" for top-level definitions.
+    pub container: String,
+}
+
+/// Every definition and every resolved use of a name, recorded during type checking.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SymbolIndex {
+    pub defs: Vec<SymDef>,
+    /// (span of a use, index into `defs`)
+    pub refs: Vec<(Span, usize)>,
+}
+
+impl SymbolIndex {
+    /// Positions are in the file being analyzed (file 0).
+    fn contains(span: Span, line: u32, col: u32) -> bool {
+        span.file == 0 && span.line == line && col >= span.col && col < span.col + span.len
+    }
+
+    /// The definition referred to (or defined) at a 1-based line / character column.
+    pub fn at(&self, line: u32, col: u32) -> Option<usize> {
+        if let Some((_, d)) = self
+            .refs
+            .iter()
+            .find(|(s, _)| Self::contains(*s, line, col))
+        {
+            return Some(*d);
+        }
+        self.defs
+            .iter()
+            .position(|d| d.span.is_some_and(|s| Self::contains(s, line, col)))
+    }
+
+    /// The span at a position (a use or a definition name).
+    pub fn span_at(&self, line: u32, col: u32) -> Option<Span> {
+        self.refs
+            .iter()
+            .map(|(s, _)| *s)
+            .chain(self.defs.iter().filter_map(|d| d.span))
+            .find(|s| Self::contains(*s, line, col))
+    }
+
+    /// All uses of definition `def` (not including the definition itself).
+    pub fn uses(&self, def: usize) -> Vec<Span> {
+        self.refs
+            .iter()
+            .filter(|(_, d)| *d == def)
+            .map(|(s, _)| *s)
+            .collect()
+    }
+}
+
+/// Description of a standard library function for hover / completion.
+pub fn builtin_detail(library: &str, function: &str) -> Option<&'static str> {
+    Some(match (library, function) {
+        ("io", "print") => "io.print(x: int | bool | string)  — print x and a newline",
+        ("io", "write") => "io.write(x: int | bool | string)  — print x without a newline",
+        ("string", "len") => "string.len(s: string) -> int  — length in UTF-8 bytes",
+        ("string", "concat") => "string.concat(a: string, b: string) -> string  — a followed by b",
+        ("string", "byte") => {
+            "string.byte(s: string, i: int) -> int  — the byte at index i (0–255)"
+        }
+        ("string", "slice") => {
+            "string.slice(s: string, start: int, end: int) -> string  — bytes start..end"
+        }
+        ("string", "from_int") => "string.from_int(n: int) -> string  — decimal text of n",
+        ("shell", "shell") | ("", "shell") => {
+            "shell(command: string) -> int  — run a shell command at run time, return its exit code"
+        }
+        _ => return None,
+    })
+}
+
+/// Options of [`check_with`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CheckOptions {
+    /// Emit [`TStmt::Line`] markers before every statement.
+    pub lines: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -130,6 +293,26 @@ pub enum TExprKind {
     Call {
         builtin: Builtin,
         args: Vec<TExpr>,
+    },
+    /// `[a, b, c]`
+    ArrayLit {
+        elem: Elem,
+        items: Vec<TExpr>,
+    },
+    /// `Name(a, b)`: a new struct value.
+    StructNew {
+        id: u32,
+        fields: Vec<TExpr>,
+    },
+    /// `value.field` (field by index)
+    Field {
+        base: Box<TExpr>,
+        field: usize,
+    },
+    /// `array[index]` (bounds-checked at run time)
+    Index {
+        base: Box<TExpr>,
+        index: Box<TExpr>,
     },
     /// 呼叫自訂函數
     FnCall {
@@ -170,7 +353,13 @@ pub fn const_eval(e: &TExpr, globals: &[Const]) -> Result<Const, ConstError> {
         TExprKind::Bool(v) => Const::Bool(*v),
         TExprKind::Str(s) => Const::Str(s.clone()),
         TExprKind::Global(id) => globals.get(*id).cloned().ok_or(NotConstant)?,
-        TExprKind::Local(_) | TExprKind::Call { .. } | TExprKind::FnCall { .. } => {
+        TExprKind::Local(_)
+        | TExprKind::Call { .. }
+        | TExprKind::FnCall { .. }
+        | TExprKind::ArrayLit { .. }
+        | TExprKind::StructNew { .. }
+        | TExprKind::Field { .. }
+        | TExprKind::Index { .. } => {
             return Err(NotConstant);
         }
         TExprKind::Neg(inner) => Const::Int(int(inner)?.wrapping_neg()),
@@ -251,8 +440,12 @@ struct Frame {
     /// Innermost scope last.
     scopes: Vec<HashMap<String, usize>>,
     locals: Vec<Local>,
+    /// Symbol index definition of each local (`usize::MAX`: none).
+    defs: Vec<usize>,
     /// `for` loop variables (read-only).
     readonly: Vec<usize>,
+    /// Local `const`s (read-only).
+    consts: Vec<usize>,
     loop_depth: usize,
     saw_return: bool,
 }
@@ -267,6 +460,29 @@ struct Checker {
     frame: Frame,
     errors: Vec<Diagnostic>,
     warnings: Vec<Diagnostic>,
+    opts: CheckOptions,
+    index: SymbolIndex,
+    /// Definition of each function signature (same order as `sigs`).
+    fn_defs: Vec<usize>,
+    /// Definition of each global (by `globals` index).
+    global_defs: HashMap<usize, usize>,
+    /// Definitions of standard library names (`io`, `io.print`).
+    lib_defs: HashMap<String, usize>,
+    /// Name of what is being checked (function name, `--main`, `--run`).
+    container: String,
+    /// Global `const`s: value (a literal expression) and symbol definition.
+    consts: HashMap<String, (TExpr, usize)>,
+    /// The unit (file) being checked.
+    unit: usize,
+    /// Per unit: module name and imports.
+    unit_names: Vec<String>,
+    unit_imports: Vec<HashMap<String, usize>>,
+    /// Per unit: loaded standard libraries.
+    unit_loaded: Vec<Vec<String>>,
+    structs: Vec<TStruct>,
+    /// Struct name key → index.
+    struct_index: HashMap<String, u32>,
+    struct_defs: Vec<usize>,
 }
 
 /// 不能拿來當函數名稱的保留字。
@@ -291,6 +507,36 @@ impl Checker {
             .push(Diagnostic::new(code, msg, span).with_help(help));
     }
 
+    /// Name of an item of `unit` in the shared function / global tables.
+    fn key_in(unit: usize, name: &str) -> String {
+        if unit == 0 {
+            name.to_string()
+        } else {
+            format!("{unit}\u{1}{name}")
+        }
+    }
+
+    fn key(&self, name: &str) -> String {
+        Self::key_in(self.unit, name)
+    }
+
+    /// How an item of the current unit is shown (`util.add` for modules).
+    fn shown_name(&self, name: &str) -> String {
+        match self.unit_names.get(self.unit) {
+            Some(m) if !m.is_empty() => format!("{m}.{name}"),
+            _ => name.to_string(),
+        }
+    }
+
+    /// The unit imported as `alias` by the current unit (a local variable of the
+    /// same name hides it).
+    fn module_alias(&self, alias: &str) -> Option<usize> {
+        if self.frame.scopes.iter().any(|s| s.contains_key(alias)) {
+            return None;
+        }
+        self.unit_imports.get(self.unit)?.get(alias).copied()
+    }
+
     fn is_loaded(&self, lib: &str) -> bool {
         self.loaded.iter().any(|l| l == lib)
     }
@@ -299,6 +545,19 @@ impl Checker {
         match name {
             "int" => Some(Type::Int),
             "bool" => Some(Type::Bool),
+            n if self.struct_index.contains_key(&self.key(n)) => {
+                Some(Type::Struct(self.struct_index[&self.key(n)]))
+            }
+            n if n.ends_with("[]") => {
+                let elem = self.resolve_type(&n[..n.len() - 2], span)?;
+                match Elem::of(elem) {
+                    Some(e) => Some(Type::Array(e)),
+                    None => {
+                        self.err("E0209", format!("unknown type `{n}`"), span);
+                        None
+                    }
+                }
+            }
             "string" => {
                 if !self.is_loaded("string") {
                     self.err_help(
@@ -315,7 +574,7 @@ impl Checker {
                     "E0209",
                     format!("unknown type `{other}`"),
                     span,
-                    "the available types are `int`, `bool` and `string`",
+                    "the available types are `int`, `bool`, `string` and arrays of them (`int[]`)",
                 );
                 None
             }
@@ -335,12 +594,90 @@ impl Checker {
         std::mem::replace(&mut self.frame, old.1).locals
     }
 
+    fn add_def(&mut self, name: &str, kind: SymKind, span: Option<Span>, detail: String) -> usize {
+        let container = match kind {
+            SymKind::Function | SymKind::Global | SymKind::Library | SymKind::Builtin => {
+                String::new()
+            }
+            SymKind::Constant
+                if self.context == Context::GlobalInit || self.frame.scopes.is_empty() =>
+            {
+                String::new()
+            }
+            _ => self.container.clone(),
+        };
+        self.index.defs.push(SymDef {
+            name: name.to_string(),
+            kind,
+            span,
+            detail,
+            container,
+        });
+        self.index.defs.len() - 1
+    }
+
+    /// Record the definition of local `id` (a parameter, variable or loop variable).
+    fn record_local(&mut self, id: usize, name: &Ident, kind: SymKind) {
+        let ty = self.frame.locals[id].ty;
+        let d = self.add_def(&name.name, kind, Some(name.span), ty.to_string());
+        self.frame.defs[id] = d;
+    }
+
+    fn add_ref(&mut self, span: Span, def: usize) {
+        if def != usize::MAX {
+            self.index.refs.push((span, def));
+        }
+    }
+
+    fn ref_place(&mut self, place: Place, span: Span) {
+        let d = match place {
+            Place::Local(id) => self.frame.defs.get(id).copied(),
+            Place::Global(id) => self.global_defs.get(&id).copied(),
+        };
+        if let Some(d) = d {
+            self.add_ref(span, d);
+        }
+    }
+
+    /// Definition of a standard library name (`io`, or `io.print` with `function`).
+    fn lib_def(&mut self, library: &str, function: Option<&str>) -> usize {
+        let key = match function {
+            Some(f) => format!("{library}.{f}"),
+            None => library.to_string(),
+        };
+        if let Some(d) = self.lib_defs.get(&key) {
+            return *d;
+        }
+        let (kind, detail) = match function {
+            Some(f) => (
+                SymKind::Builtin,
+                builtin_detail(library, f).unwrap_or("").to_string(),
+            ),
+            None => (
+                SymKind::Library,
+                format!(
+                    "library `{library}`: {}",
+                    stdlib::functions_of(library).join(", ")
+                ),
+            ),
+        };
+        let name = if library.is_empty() {
+            function.unwrap_or("").to_string()
+        } else {
+            key.clone()
+        };
+        let d = self.add_def(&name, kind, None, detail);
+        self.lib_defs.insert(key, d);
+        d
+    }
+
     fn declare_local(&mut self, name: &str, ty: Type) -> usize {
         let id = self.frame.locals.len();
         self.frame.locals.push(Local {
             name: name.to_string(),
             ty,
         });
+        self.frame.defs.push(usize::MAX);
         self.frame
             .scopes
             .last_mut()
@@ -363,7 +700,9 @@ impl Checker {
                 return Some(Place::Local(id));
             }
         }
-        self.global_index.get(name).map(|&id| Place::Global(id))
+        self.global_index
+            .get(&self.key(name))
+            .map(|&id| Place::Global(id))
     }
 
     fn place_type(&self, place: Place) -> Type {
@@ -385,7 +724,7 @@ impl Checker {
 
     fn unknown_variable(&mut self, name: &str, span: Span) {
         let msg = format!("cannot find variable `{name}` in this scope");
-        if self.fn_index.contains_key(name) {
+        if self.fn_index.contains_key(&self.key(name)) {
             self.err_help(
                 "E0207",
                 msg,
@@ -459,7 +798,16 @@ impl Checker {
                 continue;
             };
             match param {
-                Param::Printable => {}
+                Param::Printable if t.ty.is_basic() => {}
+                Param::Printable => {
+                    self.err_help(
+                        "E0206",
+                        format!("mismatched types: expected `int`, `bool` or `string`, found `{}`", t.ty),
+                        arg.span,
+                        "print the elements one by one, e.g. `for i in 0..array.len(xs) { io.print(xs[i]) }`",
+                    );
+                    ok = false;
+                }
                 Param::Exact(want) if *want == t.ty => {}
                 Param::Exact(want) => {
                     self.err(
@@ -476,8 +824,54 @@ impl Checker {
     }
 
     /// `name(args)`：自訂函數，或不需前綴的函式庫函式（`shell`）。
+    /// Call user function `id` (signature checks).
+    fn user_call(
+        &mut self,
+        id: usize,
+        function: &Ident,
+        args: &[Expr],
+        span: Span,
+    ) -> Option<TExpr> {
+        let params: Vec<Param> = self.sigs[id]
+            .params
+            .iter()
+            .map(|t| Param::Exact(*t))
+            .collect();
+        let ret = self.sigs[id].ret;
+        let what = format!("function `{}`", self.sigs[id].name);
+        let targs = self.check_args(&what, &params, args, span)?;
+        let _ = function;
+        Some(TExpr {
+            kind: TExprKind::FnCall {
+                func: id,
+                args: targs,
+            },
+            ty: ret,
+        })
+    }
+
     fn fn_call(&mut self, function: &Ident, args: &[Expr], span: Span) -> Option<TExpr> {
-        if let Some(&id) = self.fn_index.get(&function.name) {
+        if !self.fn_index.contains_key(&self.key(&function.name))
+            && let Some(&sid) = self.struct_index.get(&self.key(&function.name))
+        {
+            // `Point(1, 2)`: construct a struct, fields in declaration order.
+            let d = self.struct_defs[sid as usize];
+            self.add_ref(function.span, d);
+            let params: Vec<Param> = self.structs[sid as usize]
+                .fields
+                .iter()
+                .map(|(_, t)| Param::Exact(*t))
+                .collect();
+            let what = format!("struct `{}`", function.name);
+            let fields = self.check_args(&what, &params, args, span)?;
+            return Some(TExpr {
+                kind: TExprKind::StructNew { id: sid, fields },
+                ty: Type::Struct(sid),
+            });
+        }
+        if let Some(&id) = self.fn_index.get(&self.key(&function.name)) {
+            let d = self.fn_defs[id];
+            self.add_ref(function.span, d);
             let params: Vec<Param> = self.sigs[id]
                 .params
                 .iter()
@@ -495,6 +889,8 @@ impl Checker {
             });
         }
         if let Some((lib, sig)) = stdlib::lookup_global(&function.name) {
+            let d = self.lib_def("", Some(&function.name));
+            self.add_ref(function.span, d);
             if !self.is_loaded(lib) {
                 self.err_help(
                     "E0203",
@@ -543,8 +939,17 @@ impl Checker {
         }
         match op {
             BinOp::Eq | BinOp::Ne => {
-                if l == r {
+                if l == r && l.is_basic() {
                     return Some(Type::Bool);
+                }
+                if l == r {
+                    self.err_help(
+                        "E0211",
+                        msg(),
+                        span,
+                        "arrays are compared element by element in a loop; `==` would only compare which array it is",
+                    );
+                    return None;
                 }
                 self.err_help(
                     "E0206",
@@ -601,7 +1006,15 @@ impl Checker {
                 ty: Type::Str,
             }),
             ExprKind::Var(name) => match self.lookup(name) {
-                Some(place) => Some(self.place_expr(place)),
+                Some(place) => {
+                    self.ref_place(place, e.span);
+                    Some(self.place_expr(place))
+                }
+                None if self.consts.contains_key(&self.key(name)) => {
+                    let (value, def) = self.consts[&self.key(name)].clone();
+                    self.add_ref(e.span, def);
+                    Some(value)
+                }
                 None => {
                     self.unknown_variable(name, e.span);
                     None
@@ -652,12 +1065,264 @@ impl Checker {
                 })
             }
             ExprKind::FnCall { function, args } => self.fn_call(function, args, e.span),
+            ExprKind::ArrayLit(items) => {
+                let mut titems = Vec::new();
+                for it in items {
+                    titems.push(self.value(it));
+                }
+                let Some(first) = titems.first().cloned().flatten() else {
+                    if items.is_empty() {
+                        self.err_help(
+                            "E0237",
+                            "cannot infer the element type of an empty array `[]`",
+                            e.span,
+                            "use `array.new(0, 0)` for an empty `int[]` (or `array.new(0, \"\")` for `string[]`)",
+                        );
+                    }
+                    return None;
+                };
+                let Some(elem) = Elem::of(first.ty) else {
+                    self.err(
+                        "E0206",
+                        format!("an array cannot hold `{}` values", first.ty),
+                        items[0].span,
+                    );
+                    return None;
+                };
+                let mut out = Vec::new();
+                for (it, t) in items.iter().zip(titems) {
+                    let t = t?;
+                    if t.ty != elem.ty() {
+                        self.err(
+                            "E0206",
+                            format!(
+                                "mismatched types: this array holds `{}`, found `{}`",
+                                elem.ty(),
+                                t.ty
+                            ),
+                            it.span,
+                        );
+                        return None;
+                    }
+                    out.push(t);
+                }
+                Some(TExpr {
+                    kind: TExprKind::ArrayLit { elem, items: out },
+                    ty: Type::Array(elem),
+                })
+            }
+            ExprKind::Index { base, index } => {
+                let (b, i) = (self.value(base), self.value(index));
+                let (b, i) = (b?, i?);
+                let Type::Array(elem) = b.ty else {
+                    self.err(
+                        "E0211",
+                        format!("cannot index a value of type `{}`", b.ty),
+                        base.span,
+                    );
+                    return None;
+                };
+                if i.ty != Type::Int {
+                    self.err(
+                        "E0206",
+                        format!("mismatched types: an index must be `int`, found `{}`", i.ty),
+                        index.span,
+                    );
+                    return None;
+                }
+                Some(TExpr {
+                    kind: TExprKind::Index {
+                        base: Box::new(b),
+                        index: Box::new(i),
+                    },
+                    ty: elem.ty(),
+                })
+            }
+            ExprKind::Call {
+                library,
+                function,
+                args,
+            } if library.name == "array" && self.module_alias("array").is_none() => {
+                if !self.is_loaded("array") {
+                    self.err_help(
+                        "E0203",
+                        "library `array` is not loaded",
+                        library.span,
+                        "add `--init using array` at the top of the file",
+                    );
+                    return None;
+                }
+                let d = self.lib_def("array", None);
+                self.add_ref(library.span, d);
+                let (builtin, n) = match function.name.as_str() {
+                    "new" => (Builtin::ArrayNew, 2),
+                    "len" => (Builtin::ArrayLen, 1),
+                    "push" => (Builtin::ArrayPush, 2),
+                    other => {
+                        self.err_help(
+                            "E0204",
+                            format!("library `array` has no function named `{other}`"),
+                            function.span,
+                            "available functions in `array`: `new`, `len`, `push`",
+                        );
+                        return None;
+                    }
+                };
+                let d = self.lib_def("array", Some(&function.name));
+                self.add_ref(function.span, d);
+                if args.len() != n {
+                    self.err(
+                        "E0205",
+                        format!(
+                            "`array.{}` takes {} but {} supplied",
+                            function.name,
+                            count(n, "argument"),
+                            supplied(args.len())
+                        ),
+                        e.span,
+                    );
+                    return None;
+                }
+                let targs: Vec<Option<TExpr>> = args.iter().map(|a| self.value(a)).collect();
+                let targs: Vec<TExpr> = targs.into_iter().collect::<Option<_>>()?;
+                let ty = match builtin {
+                    Builtin::ArrayNew => {
+                        if targs[0].ty != Type::Int {
+                            self.err(
+                                "E0206",
+                                format!(
+                                    "mismatched types: the count must be `int`, found `{}`",
+                                    targs[0].ty
+                                ),
+                                args[0].span,
+                            );
+                            return None;
+                        }
+                        let Some(elem) = Elem::of(targs[1].ty) else {
+                            self.err(
+                                "E0206",
+                                format!("an array cannot hold `{}` values", targs[1].ty),
+                                args[1].span,
+                            );
+                            return None;
+                        };
+                        Type::Array(elem)
+                    }
+                    _ => {
+                        let Type::Array(elem) = targs[0].ty else {
+                            self.err(
+                                "E0206",
+                                format!(
+                                    "mismatched types: expected an array, found `{}`",
+                                    targs[0].ty
+                                ),
+                                args[0].span,
+                            );
+                            return None;
+                        };
+                        if builtin == Builtin::ArrayPush {
+                            if targs[1].ty != elem.ty() {
+                                self.err(
+                                    "E0206",
+                                    format!(
+                                        "mismatched types: this array holds `{}`, found `{}`",
+                                        elem.ty(),
+                                        targs[1].ty
+                                    ),
+                                    args[1].span,
+                                );
+                                return None;
+                            }
+                            Type::Void
+                        } else {
+                            Type::Int
+                        }
+                    }
+                };
+                Some(TExpr {
+                    kind: TExprKind::Call {
+                        builtin,
+                        args: targs,
+                    },
+                    ty,
+                })
+            }
+            ExprKind::Field { base, field } => {
+                let object = self.value(base)?;
+                self.field_of(object, field)
+            }
+            ExprKind::Member { base, member } if self.lookup(&base.name).is_some() => {
+                let place = self.lookup(&base.name).unwrap();
+                self.ref_place(place, base.span);
+                let object = self.place_expr(place);
+                self.field_of(object, member)
+            }
+            ExprKind::Member { base, member } => {
+                let Some(m) = self.module_alias(&base.name) else {
+                    self.err_help(
+                        "E0215",
+                        format!("`{}` is not a module, so `{}.{}` does not exist", base.name, base.name, member.name),
+                        e.span,
+                        "import a module with `--init using \"<name>.rux\"`; library functions are called with parentheses, e.g. `io.print(x)`",
+                    );
+                    return None;
+                };
+                let key = Self::key_in(m, &member.name);
+                if let Some((value, def)) = self.consts.get(&key).cloned() {
+                    self.add_ref(member.span, def);
+                    return Some(value);
+                }
+                if let Some(&id) = self.global_index.get(&key) {
+                    if let Some(d) = self.global_defs.get(&id).copied() {
+                        self.add_ref(member.span, d);
+                    }
+                    return Some(self.place_expr(Place::Global(id)));
+                }
+                self.err(
+                    "E0215",
+                    format!(
+                        "module `{}` has no constant or global variable named `{}`",
+                        base.name, member.name
+                    ),
+                    member.span,
+                );
+                None
+            }
+            ExprKind::Call {
+                library,
+                function,
+                args,
+            } if self.module_alias(&library.name).is_some() => {
+                let m = self.module_alias(&library.name).unwrap();
+                let Some(&id) = self.fn_index.get(&Self::key_in(m, &function.name)) else {
+                    self.err(
+                        "E0221",
+                        format!(
+                            "module `{}` has no function named `{}`",
+                            library.name, function.name
+                        ),
+                        function.span,
+                    );
+                    return None;
+                };
+                let d = self.fn_defs[id];
+                self.add_ref(function.span, d);
+                self.user_call(id, function, args, e.span)
+            }
             ExprKind::Call {
                 library,
                 function,
                 args,
             } => {
                 let lib = library.name.as_str();
+                if stdlib::LIBRARIES.contains(&lib) {
+                    let d = self.lib_def(lib, None);
+                    self.add_ref(library.span, d);
+                    if stdlib::lookup(lib, &function.name).is_some() {
+                        let d = self.lib_def(lib, Some(&function.name));
+                        self.add_ref(function.span, d);
+                    }
+                }
                 if let Some(why) = stdlib::reserved_library(lib) {
                     self.err("E0229", format!("library `{lib}` is {why}"), library.span);
                     return None;
@@ -785,6 +1450,7 @@ impl Checker {
                 let end = bound(self, end);
                 self.frame.scopes.push(HashMap::new());
                 let id = self.declare_local(&var.name, Type::Int);
+                self.record_local(id, var, SymKind::LoopVar);
                 self.frame.readonly.push(id);
                 self.frame.loop_depth += 1;
                 let (body, _) = self.stmts(body);
@@ -827,7 +1493,12 @@ impl Checker {
 
     fn simple_stmt(&mut self, s: &Stmt) -> Option<TStmt> {
         match s {
-            Stmt::VarDecl { ty, name, value } => {
+            Stmt::VarDecl {
+                ty,
+                name,
+                value,
+                constant,
+            } => {
                 let declared = self.resolve_type(&ty.name, ty.span);
                 let v = self.value(value);
                 if self.declared_in_current_scope(&name.name) {
@@ -841,6 +1512,12 @@ impl Checker {
                 let declared = declared?;
                 // 即使初始值有錯也登記變數，避免後續產生連帶錯誤。
                 let id = self.declare_local(&name.name, declared);
+                if *constant {
+                    self.frame.consts.push(id);
+                    self.record_local(id, name, SymKind::Constant);
+                } else {
+                    self.record_local(id, name, SymKind::Local);
+                }
                 let v = v?;
                 if v.ty != declared {
                     let msg = format!(
@@ -858,12 +1535,153 @@ impl Checker {
                     value: v,
                 })
             }
+            Stmt::FieldAssign {
+                object,
+                field,
+                op,
+                value,
+            } => {
+                let v = self.value(value);
+                let object = self.value(object)?;
+                let Type::Struct(sid) = object.ty else {
+                    self.err(
+                        "E0215",
+                        format!("a value of type `{}` has no fields", object.ty),
+                        field.span,
+                    );
+                    return None;
+                };
+                let Some(fi) = self.structs[sid as usize]
+                    .fields
+                    .iter()
+                    .position(|(n, _)| *n == field.name)
+                else {
+                    self.err(
+                        "E0215",
+                        format!("struct `{}` has no field `{}`", object.ty, field.name),
+                        field.span,
+                    );
+                    return None;
+                };
+                let want = self.structs[sid as usize].fields[fi].1;
+                let v = v?;
+                match op {
+                    None if v.ty != want => {
+                        self.err(
+                            "E0206",
+                            format!(
+                                "mismatched types: field `{}` is `{want}`, found `{}`",
+                                field.name, v.ty
+                            ),
+                            value.span,
+                        );
+                        return None;
+                    }
+                    Some(op) if want != Type::Int || v.ty != Type::Int => {
+                        self.err(
+                            "E0211",
+                            format!("`{}=` needs `int` on both sides", op.symbol()),
+                            value.span,
+                        );
+                        return None;
+                    }
+                    _ => {}
+                }
+                Some(TStmt::FieldStore {
+                    object,
+                    field: fi,
+                    op: *op,
+                    value: v,
+                })
+            }
+            Stmt::IndexAssign {
+                target,
+                index,
+                op,
+                value,
+            } => {
+                let (i, v) = (self.value(index), self.value(value));
+                let Some(place) = self.lookup(&target.name) else {
+                    self.unknown_variable(&target.name, target.span);
+                    return None;
+                };
+                self.ref_place(place, target.span);
+                let array = self.place_expr(place);
+                let Type::Array(elem) = array.ty else {
+                    self.err(
+                        "E0211",
+                        format!("cannot index a value of type `{}`", array.ty),
+                        target.span,
+                    );
+                    return None;
+                };
+                let (i, v) = (i?, v?);
+                if i.ty != Type::Int {
+                    self.err(
+                        "E0206",
+                        format!("mismatched types: an index must be `int`, found `{}`", i.ty),
+                        index.span,
+                    );
+                    return None;
+                }
+                match op {
+                    None if v.ty != elem.ty() => {
+                        self.err(
+                            "E0206",
+                            format!(
+                                "mismatched types: this array holds `{}`, found `{}`",
+                                elem.ty(),
+                                v.ty
+                            ),
+                            value.span,
+                        );
+                        return None;
+                    }
+                    Some(op) if elem != Elem::Int || v.ty != Type::Int => {
+                        self.err(
+                            "E0211",
+                            format!("`{}=` needs `int` on both sides", op.symbol()),
+                            value.span,
+                        );
+                        return None;
+                    }
+                    _ => {}
+                }
+                Some(TStmt::IndexStore {
+                    array,
+                    index: i,
+                    op: *op,
+                    value: v,
+                })
+            }
             Stmt::Assign { name, op, value } => {
                 let v = self.value(value);
                 let Some(place) = self.lookup(&name.name) else {
-                    self.unknown_variable(&name.name, name.span);
+                    if let Some((_, def)) = self.consts.get(&self.key(&name.name)).cloned() {
+                        self.add_ref(name.span, def);
+                        self.err_help(
+                            "E0230",
+                            format!("cannot assign to constant `{}`", name.name),
+                            name.span,
+                            "constants are read-only; declare a variable instead (`int x = …`)",
+                        );
+                    } else {
+                        self.unknown_variable(&name.name, name.span);
+                    }
                     return None;
                 };
+                self.ref_place(place, name.span);
+                if let Place::Local(id) = place
+                    && self.frame.consts.contains(&id)
+                {
+                    self.err_help(
+                        "E0230",
+                        format!("cannot assign to constant `{}`", name.name),
+                        name.span,
+                        "constants are read-only; declare a variable instead (`int x = …`)",
+                    );
+                    return None;
+                }
                 if let Place::Local(id) = place
                     && self.frame.readonly.contains(&id)
                 {
@@ -1007,6 +1825,14 @@ impl Checker {
                 break;
             }
             let (t, f) = self.stmt(s);
+            if self.opts.lines && t.is_some() {
+                let sp = s.span();
+                out.push(TStmt::Line {
+                    line: sp.line,
+                    col: sp.col,
+                    file: sp.file,
+                });
+            }
             out.extend(t);
             flow = f;
             cause = match s {
@@ -1028,7 +1854,7 @@ impl Checker {
                 format!("`{name}` is a reserved word or standard library name and cannot be used as a function name"),
                 f.name.span,
             );
-        } else if self.fn_index.contains_key(name) {
+        } else if self.fn_index.contains_key(&self.key(name)) {
             self.err(
                 "E0213",
                 format!("function `{name}` is defined multiple times"),
@@ -1056,25 +1882,57 @@ impl Checker {
             Some(t) => self.resolve_type(&t.name, t.span).unwrap_or(Type::Int),
         };
         let id = self.sigs.len();
+        let shown: Vec<String> = f
+            .params
+            .iter()
+            .zip(&params)
+            .map(|(p, t)| format!("{t} {}", p.name.name))
+            .collect();
+        let detail = format!(
+            "{name}({}){}",
+            shown.join(", "),
+            if ret == Type::Void {
+                String::new()
+            } else {
+                format!(" -> {ret}")
+            }
+        );
+        let d = self.add_def(name, SymKind::Function, Some(f.name.span), detail);
+        self.fn_defs.push(d);
+        let shown = self.shown_name(name);
         self.sigs.push(FnSig {
-            name: name.clone(),
+            name: shown,
             params,
             ret,
         });
-        self.fn_index.entry(name.clone()).or_insert(id);
+        let key = self.key(name);
+        self.fn_index.entry(key).or_insert(id);
     }
 
     /// 第二階段：全域變數（初始值在編譯期求值）。
     fn declare_global(&mut self, g: &GlobalDecl) {
         let declared = self.resolve_type(&g.ty.name, g.ty.span);
+        let def = self.add_def(
+            &g.name.name,
+            if g.constant {
+                SymKind::Constant
+            } else {
+                SymKind::Global
+            },
+            Some(g.name.span),
+            g.ty.name.clone(),
+        );
         let old = self.enter(Context::GlobalInit);
         let v = self.value(&g.value);
         self.leave(old);
-        if self.global_index.contains_key(&g.name.name) {
+        if self.global_index.contains_key(&self.key(&g.name.name))
+            || self.consts.contains_key(&self.key(&g.name.name))
+        {
             self.err(
                 "E0228",
                 format!(
-                    "global variable `{}` is defined multiple times",
+                    "global {} `{}` is defined multiple times",
+                    if g.constant { "constant" } else { "variable" },
                     g.name.name
                 ),
                 g.name.span,
@@ -1097,11 +1955,36 @@ impl Checker {
         }
         let inits: Vec<Const> = self.globals.iter().map(|g| g.init.clone()).collect();
         match const_eval(&v, &inits) {
+            Ok(init) if g.constant => {
+                // A constant has no storage: every use becomes its value.
+                let kind = match &init {
+                    Const::Int(x) => TExprKind::Int(*x),
+                    Const::Bool(x) => TExprKind::Bool(*x),
+                    Const::Str(x) => TExprKind::Str(x.clone()),
+                };
+                let shown = match &init {
+                    Const::Str(x) => crate::dap::eval::quote(x),
+                    Const::Int(x) => x.to_string(),
+                    Const::Bool(x) => x.to_string(),
+                };
+                self.index.defs[def].detail = format!("const {declared} {} = {shown}", g.name.name);
+                self.consts.insert(
+                    self.key(&g.name.name),
+                    (
+                        TExpr {
+                            kind,
+                            ty: declared,
+                        },
+                        def,
+                    ),
+                );
+            }
             Ok(init) => {
+                self.global_defs.insert(self.globals.len(), def);
                 self.global_index
-                    .insert(g.name.name.clone(), self.globals.len());
+                    .insert(self.key(&g.name.name), self.globals.len());
                 self.globals.push(TGlobal {
-                    name: g.name.name.clone(),
+                    name: self.shown_name(&g.name.name),
                     ty: declared,
                     init,
                 });
@@ -1109,7 +1992,8 @@ impl Checker {
             Err(ConstError::NotConstant) => self.err_help(
                 "E0226",
                 format!(
-                    "the initial value of global variable `{}` must be a compile-time constant",
+                    "the initial value of global {} `{}` must be a compile-time constant",
+                    if g.constant { "constant" } else { "variable" },
                     g.name.name
                 ),
                 g.value.span,
@@ -1119,7 +2003,8 @@ impl Checker {
             Err(ConstError::DivisionByZero) => self.err(
                 "E0227",
                 format!(
-                    "the initial value of global variable `{}` divides by zero",
+                    "the initial value of global {} `{}` divides by zero",
+                    if g.constant { "constant" } else { "variable" },
                     g.name.name
                 ),
                 g.value.span,
@@ -1130,15 +2015,18 @@ impl Checker {
     /// 第三階段：檢查函數本體。
     fn define_function(&mut self, id: usize, f: &FunctionDecl) -> TFunction {
         let old = self.enter(Context::Function(id));
+        self.container = self.sigs[id].name.clone();
         for (p, ty) in f.params.iter().zip(self.sigs[id].params.clone()) {
             if !self.declared_in_current_scope(&p.name.name) {
-                self.declare_local(&p.name.name, ty);
+                let l = self.declare_local(&p.name.name, ty);
+                self.record_local(l, &p.name, SymKind::Param);
             } else {
                 // 重複的參數名稱已回報錯誤；仍保留位置讓參數數量一致。
                 self.frame.locals.push(Local {
                     name: p.name.name.clone(),
                     ty,
                 });
+                self.frame.defs.push(usize::MAX);
             }
         }
         let (body, flow) = self.stmts(&f.body);
@@ -1167,17 +2055,191 @@ impl Checker {
         }
         let locals = self.leave(old);
         TFunction {
-            name: f.name.name.clone(),
+            name: self.sigs[id].name.clone(),
             params: self.sigs[id].params.clone(),
             ret,
             locals,
             body,
+            line: f.name.span.line,
+            external: None,
+        }
+    }
+
+    /// `object.field` for a struct-typed `object`.
+    fn field_of(&mut self, object: TExpr, member: &Ident) -> Option<TExpr> {
+        let Type::Struct(sid) = object.ty else {
+            self.err(
+                "E0215",
+                format!("a value of type `{}` has no fields", object.ty),
+                member.span,
+            );
+            return None;
+        };
+        let Some(field) = self.structs[sid as usize]
+            .fields
+            .iter()
+            .position(|(n, _)| *n == member.name)
+        else {
+            let names: Vec<&str> = self.structs[sid as usize]
+                .fields
+                .iter()
+                .map(|(n, _)| n.as_str())
+                .collect();
+            self.err_help(
+                "E0215",
+                format!("struct `{}` has no field `{}`", object.ty, member.name),
+                member.span,
+                format!("its fields are: {}", backticked(&names)),
+            );
+            return None;
+        };
+        let ty = self.structs[sid as usize].fields[field].1;
+        Some(TExpr {
+            kind: TExprKind::Field {
+                base: Box::new(object),
+                field,
+            },
+            ty,
+        })
+    }
+
+    /// Register the name of a struct (fields are resolved by [`Self::define_struct`]).
+    fn declare_struct(&mut self, s: &StructDecl) {
+        let key = self.key(&s.name.name);
+        if self.struct_index.contains_key(&key)
+            || RESERVED.contains(&s.name.name.as_str())
+            || stdlib::LIBRARIES.contains(&s.name.name.as_str())
+        {
+            self.err(
+                "E0213",
+                format!(
+                    "`{}` is already defined (or reserved) and cannot name a struct",
+                    s.name.name
+                ),
+                s.name.span,
+            );
+            return;
+        }
+        let id = self.structs.len() as u32;
+        self.structs.push(TStruct {
+            name: self.shown_name(&s.name.name),
+            fields: Vec::new(),
+        });
+        self.struct_index.insert(key, id);
+        let d = self.add_def(
+            &s.name.name,
+            SymKind::Struct,
+            Some(s.name.span),
+            String::new(),
+        );
+        self.struct_defs.push(d);
+    }
+
+    fn define_struct(&mut self, s: &StructDecl) {
+        let Some(&id) = self.struct_index.get(&self.key(&s.name.name)) else {
+            return;
+        };
+        if !self.structs[id as usize].fields.is_empty() {
+            return; // a duplicate declaration (already reported)
+        }
+        let mut fields = Vec::new();
+        for f in &s.fields {
+            if fields
+                .iter()
+                .any(|(n, _): &(String, Type)| *n == f.name.name)
+            {
+                self.err(
+                    "E0208",
+                    format!("field `{}` is declared more than once", f.name.name),
+                    f.name.span,
+                );
+                continue;
+            }
+            if let Some(t) = self.resolve_type(&f.ty.name, f.ty.span) {
+                fields.push((f.name.name.clone(), t));
+            }
+        }
+        if fields.is_empty() {
+            self.err(
+                "E0238",
+                format!("struct `{}` has no fields", s.name.name),
+                s.name.span,
+            );
+        }
+        let shown: Vec<String> = fields.iter().map(|(n, t)| format!("{t} {n}")).collect();
+        let d = self.struct_defs[id as usize];
+        self.index.defs[d].detail = format!("struct {} {{ {} }}", s.name.name, shown.join(", "));
+        self.structs[id as usize].fields = fields;
+    }
+
+    /// Declare a C function (`extern`): a signature, no body. Returns its TFunction.
+    fn declare_extern(&mut self, e: &ExternDecl) -> TFunction {
+        let name = &e.name.name;
+        if !name
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        {
+            self.err_help(
+                "E0235",
+                format!("`{name}` is not a valid C symbol name"),
+                e.name.span,
+                "C symbols use ASCII letters, digits and `_`",
+            );
+        }
+        if e.library.trim().is_empty() {
+            self.err(
+                "E0235",
+                "the library of an `extern` function must not be empty",
+                e.library_span,
+            );
+        }
+        let decl = FunctionDecl {
+            name: e.name.clone(),
+            params: e.params.clone(),
+            ret: e.ret.clone(),
+            body: Vec::new(),
+            span: e.name.span,
+        };
+        let id = self.sigs.len();
+        self.declare_function(&decl);
+        if self.sigs[id].ret == Type::Str {
+            self.err_help(
+                "E0236",
+                format!("extern function `{name}` cannot return `string`"),
+                e.ret.as_ref().map(|r| r.span).unwrap_or(e.name.span),
+                "runX cannot know who owns a C string; return an `int` length or a `bool` instead",
+            );
+        }
+        if let Some(d) = self.index.defs.get_mut(self.fn_defs[id]) {
+            d.detail = format!("extern \"{}\" {}", e.library, d.detail);
+        }
+        TFunction {
+            name: self.sigs[id].name.clone(),
+            params: self.sigs[id].params.clone(),
+            ret: self.sigs[id].ret,
+            locals: Vec::new(),
+            body: Vec::new(),
+            line: e.name.span.line,
+            external: Some(ExternSym {
+                symbol: name.clone(),
+                library: e.library.clone(),
+                file: e.name.span.file,
+            }),
         }
     }
 
     /// `--run <目標>`
     fn run_directive(&mut self, target: &Expr) -> Option<TStmt> {
         let old = self.enter(Context::Run);
+        self.container = "--run".into();
+        if let ExprKind::Var(name) = &target.kind
+            && let Some(&id) = self.fn_index.get(name)
+        {
+            let d = self.fn_defs[id];
+            self.add_ref(target.span, d);
+        }
         let result = match &target.kind {
             ExprKind::Var(name) => match self.fn_index.get(name) {
                 Some(&id) if self.sigs[id].params.is_empty() => Some(TStmt::Expr(TExpr {
@@ -1255,7 +2317,50 @@ fn backticked(items: &[&str]) -> String {
 
 /// 對整個程式做語意分析與型別檢查。
 pub fn check(program: &Program) -> Result<TypedProgram, Vec<Diagnostic>> {
+    check_with(program, CheckOptions::default())
+}
+
+/// Like [`check`], with options (e.g. line markers for debug information).
+pub fn check_with(program: &Program, opts: CheckOptions) -> Result<TypedProgram, Vec<Diagnostic>> {
+    check_indexed(program, opts).0
+}
+
+/// Like [`check_with`], also returning the symbol index (even when there are errors).
+pub fn check_indexed(
+    program: &Program,
+    opts: CheckOptions,
+) -> (Result<TypedProgram, Vec<Diagnostic>>, SymbolIndex) {
+    let unit = Unit {
+        name: String::new(),
+        program: program.clone(),
+        imports: HashMap::new(),
+    };
+    check_units(std::slice::from_ref(&unit), opts)
+}
+
+/// Check a program made of several files: `units[0]` is the file being compiled,
+/// the others are modules it (or another module) imports. Each module has its own
+/// namespace; `<module>.<function>(…)` and `<module>.<name>` reach into it.
+pub fn check_units(
+    units: &[Unit],
+    opts: CheckOptions,
+) -> (Result<TypedProgram, Vec<Diagnostic>>, SymbolIndex) {
+    let program = &units[0].program;
     let mut c = Checker {
+        opts,
+        index: SymbolIndex::default(),
+        fn_defs: Vec::new(),
+        global_defs: HashMap::new(),
+        lib_defs: HashMap::new(),
+        container: String::new(),
+        consts: HashMap::new(),
+        unit: 0,
+        unit_names: units.iter().map(|u| u.name.clone()).collect(),
+        unit_imports: units.iter().map(|u| u.imports.clone()).collect(),
+        unit_loaded: vec![Vec::new(); units.len()],
+        structs: Vec::new(),
+        struct_index: HashMap::new(),
+        struct_defs: Vec::new(),
         loaded: Vec::new(),
         sigs: Vec::new(),
         fn_index: HashMap::new(),
@@ -1264,50 +2369,108 @@ pub fn check(program: &Program) -> Result<TypedProgram, Vec<Diagnostic>> {
         context: Context::Main,
         frame: Frame::default(),
         errors: Vec::new(),
-        warnings: program.warnings.clone(),
+        warnings: units
+            .iter()
+            .flat_map(|u| u.program.warnings.clone())
+            .collect(),
     };
-    for init in &program.inits {
-        let lib = &init.library;
-        if let Some(why) = stdlib::reserved_library(&lib.name) {
-            c.err_help(
-                "E0229",
-                format!("library `{}` is {why}", lib.name),
-                lib.span,
-                format!("available libraries: {}", backticked(stdlib::LIBRARIES)),
-            );
-        } else if !stdlib::LIBRARIES.contains(&lib.name.as_str()) {
-            let avail = backticked(stdlib::LIBRARIES);
-            c.err_help(
-                "E0201",
-                format!("unknown library `{}`", lib.name),
-                lib.span,
-                format!("available libraries: {avail}"),
-            );
-        } else if c.is_loaded(&lib.name) {
-            c.err(
-                "E0202",
-                format!("library `{}` is loaded more than once", lib.name),
-                lib.span,
-            );
-        } else {
-            c.loaded.push(lib.name.clone());
+    for (ui, u) in units.iter().enumerate() {
+        c.loaded = Vec::new();
+        for init in &u.program.inits {
+            let lib = &init.library;
+            if init.path.is_some() {
+                continue; // modules are resolved by the loader
+            }
+            if stdlib::LIBRARIES.contains(&lib.name.as_str()) {
+                let d = c.lib_def(&lib.name, None);
+                c.add_ref(lib.span, d);
+            }
+            if let Some(why) = stdlib::reserved_library(&lib.name) {
+                c.err_help(
+                    "E0229",
+                    format!("library `{}` is {why}", lib.name),
+                    lib.span,
+                    format!("available libraries: {}", backticked(stdlib::LIBRARIES)),
+                );
+            } else if !stdlib::LIBRARIES.contains(&lib.name.as_str()) {
+                let avail = backticked(stdlib::LIBRARIES);
+                c.err_help(
+                    "E0201",
+                    format!("unknown library `{}`", lib.name),
+                    lib.span,
+                    format!("available libraries: {avail}; a module file is written `--init using \"{}.rux\"`", lib.name),
+                );
+            } else if c.is_loaded(&lib.name) {
+                c.err(
+                    "E0202",
+                    format!("library `{}` is loaded more than once", lib.name),
+                    lib.span,
+                );
+            } else {
+                c.loaded.push(lib.name.clone());
+            }
+        }
+        c.unit_loaded[ui] = std::mem::take(&mut c.loaded);
+    }
+
+    // Struct types first (function signatures use them): names, then fields.
+    for (ui, u) in units.iter().enumerate() {
+        c.unit = ui;
+        c.loaded = c.unit_loaded[ui].clone();
+        for s in &u.program.structs {
+            c.declare_struct(s);
         }
     }
-
-    for f in &program.functions {
-        c.declare_function(f);
+    crate::types::set_struct_names(c.structs.iter().map(|s| s.name.clone()).collect());
+    for (ui, u) in units.iter().enumerate() {
+        c.unit = ui;
+        c.loaded = c.unit_loaded[ui].clone();
+        for s in &u.program.structs {
+            c.define_struct(s);
+        }
     }
-    for g in &program.globals {
-        c.declare_global(g);
+    // Functions of every unit (forward references and calls between modules).
+    let mut decls: Vec<(usize, &FunctionDecl)> = Vec::new();
+    for (ui, u) in units.iter().enumerate() {
+        c.unit = ui;
+        c.loaded = c.unit_loaded[ui].clone();
+        for f in &u.program.functions {
+            c.declare_function(f);
+            decls.push((ui, f));
+        }
     }
-    let functions: Vec<TFunction> = program
-        .functions
+    // Globals: imported modules first (the last loaded first), so a global's
+    // initial value can use `<module>.<constant>`.
+    for ui in (0..units.len()).rev() {
+        c.unit = ui;
+        c.loaded = c.unit_loaded[ui].clone();
+        for g in &units[ui].program.globals {
+            c.declare_global(g);
+        }
+    }
+    // C functions: declared after every runX function, so they come last.
+    let mut externs: Vec<TFunction> = Vec::new();
+    for (ui, u) in units.iter().enumerate() {
+        c.unit = ui;
+        c.loaded = c.unit_loaded[ui].clone();
+        for e in &u.program.externs {
+            externs.push(c.declare_extern(e));
+        }
+    }
+    let mut functions: Vec<TFunction> = decls
         .iter()
         .enumerate()
-        .map(|(id, f)| c.define_function(id, f))
+        .map(|(id, (ui, f))| {
+            c.unit = *ui;
+            c.loaded = c.unit_loaded[*ui].clone();
+            c.define_function(id, f)
+        })
         .collect();
+    functions.extend(externs);
 
     // The entry point (`--main` locals) has its own frame.
+    c.unit = 0;
+    c.loaded = c.unit_loaded[0].clone();
     c.context = Context::Main;
     c.frame = Frame {
         scopes: vec![HashMap::new()],
@@ -1317,17 +2480,30 @@ pub fn check(program: &Program) -> Result<TypedProgram, Vec<Diagnostic>> {
     for item in &program.entry {
         match item {
             // `run_directive` saves and restores the `--main` frame itself.
-            EntryItem::Run(r) => body.extend(c.run_directive(&r.target)),
+            EntryItem::Run(r) => {
+                let t = c.run_directive(&r.target);
+                if c.opts.lines && t.is_some() {
+                    body.push(TStmt::Line {
+                        line: r.span.line,
+                        col: r.span.col,
+                        file: r.span.file,
+                    });
+                }
+                body.extend(t);
+            }
             EntryItem::Main(_) => {
                 c.context = Context::Main;
+                c.container = "--main".into();
                 let (stmts, _) = c.stmts(&program.body);
                 body.extend(stmts);
             }
         }
     }
 
-    if c.errors.is_empty() {
+    let index = std::mem::take(&mut c.index);
+    let result = if c.errors.is_empty() {
         Ok(TypedProgram {
+            structs: std::mem::take(&mut c.structs),
             functions,
             globals: c.globals,
             locals: c.frame.locals,
@@ -1336,7 +2512,8 @@ pub fn check(program: &Program) -> Result<TypedProgram, Vec<Diagnostic>> {
         })
     } else {
         Err(c.errors)
-    }
+    };
+    (result, index)
 }
 
 #[cfg(test)]
@@ -1388,7 +2565,10 @@ mod tests {
         );
         assert_eq!(first_error("--run\n  io.print(1)\n--end"), ("E0203", 2, 3));
         // reserved for the future native UI runtime
-        assert_eq!(first_error("--init using ui\n--run\n--end"), ("E0229", 1, 14));
+        assert_eq!(
+            first_error("--init using ui\n--run\n--end"),
+            ("E0229", 1, 14)
+        );
         assert_eq!(
             first_error("--init using io\n--run\nui.window(\"x\")\n--end"),
             ("E0229", 3, 1)

@@ -1,0 +1,21 @@
+--init using io
+--init using string
+
+reverse(string s) -> string {
+    string out = ""
+    for i in 0..string.len(s) {
+        out = string.concat(string.slice(s, i, i + 1), out)
+    }
+    return out
+}
+
+--main
+    io.print(string.concat("run", "X"))
+    io.print(string.byte("A", 0))
+    io.print(string.slice("hello world", 6, 11))
+    io.print(string.from_int(0))
+    io.print(string.from_int(-9223372036854775807 - 1))
+    io.print(string.from_int(1234567))
+    io.print(reverse("abc"))
+    io.print(string.concat(string.from_int(42), "!") == "42!")
+--end

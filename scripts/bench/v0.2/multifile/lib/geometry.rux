@@ -1,0 +1,5 @@
+const int SIDE = 7
+
+area(int w, int h) -> int {
+    return w * h
+}

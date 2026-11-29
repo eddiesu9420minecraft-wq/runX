@@ -4,7 +4,7 @@
 use crate::types::Type;
 
 /// 可以用 `--init using <名稱>` 載入的函式庫。
-pub const LIBRARIES: &[&str] = &["io", "string", "shell"];
+pub const LIBRARIES: &[&str] = &["io", "string", "shell", "array"];
 
 /// 保留給未來的函式庫名稱（目前不能載入）。
 /// `ui`：Rust 原生 UI Runtime（跨平台原生 GUI），介面草案見 `docs/ui-runtime.md`。
@@ -15,7 +15,10 @@ pub const RESERVED_LIBRARIES: &[(&str, &str)] = &[(
 
 /// 保留函式庫的說明；不是保留名稱時回傳 `None`。
 pub fn reserved_library(name: &str) -> Option<&'static str> {
-    RESERVED_LIBRARIES.iter().find(|(n, _)| *n == name).map(|(_, why)| *why)
+    RESERVED_LIBRARIES
+        .iter()
+        .find(|(n, _)| *n == name)
+        .map(|(_, why)| *why)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -28,6 +31,20 @@ pub enum Builtin {
     StringLen,
     /// `shell(cmd)`：在執行期以系統命令處理器執行指令，等待結束並回傳結束碼。
     Shell,
+    /// `string.concat(a, b)`: a new string.
+    StringConcat,
+    /// `string.byte(s, i)`: the byte at index `i` (0–255), bounds-checked.
+    StringByte,
+    /// `string.slice(s, start, end)`: bytes `start..end` (bounds-checked).
+    StringSlice,
+    /// `string.from_int(n)`: decimal text.
+    StringFromInt,
+    /// `array.new(count, value)`: `count` copies of `value`.
+    ArrayNew,
+    /// `array.len(a)`: number of elements.
+    ArrayLen,
+    /// `array.push(a, value)`: append (the array grows).
+    ArrayPush,
 }
 
 /// 參數規格。
@@ -61,6 +78,30 @@ pub fn lookup(library: &str, function: &str) -> Option<Signature> {
             params: &[Param::Exact(Type::Str)],
             ret: Type::Int,
         },
+        ("string", "concat") => Signature {
+            builtin: Builtin::StringConcat,
+            params: &[Param::Exact(Type::Str), Param::Exact(Type::Str)],
+            ret: Type::Str,
+        },
+        ("string", "byte") => Signature {
+            builtin: Builtin::StringByte,
+            params: &[Param::Exact(Type::Str), Param::Exact(Type::Int)],
+            ret: Type::Int,
+        },
+        ("string", "slice") => Signature {
+            builtin: Builtin::StringSlice,
+            params: &[
+                Param::Exact(Type::Str),
+                Param::Exact(Type::Int),
+                Param::Exact(Type::Int),
+            ],
+            ret: Type::Str,
+        },
+        ("string", "from_int") => Signature {
+            builtin: Builtin::StringFromInt,
+            params: &[Param::Exact(Type::Int)],
+            ret: Type::Str,
+        },
         _ => return None,
     };
     Some(sig)
@@ -70,7 +111,8 @@ pub fn lookup(library: &str, function: &str) -> Option<Signature> {
 pub fn functions_of(library: &str) -> &'static [&'static str] {
     match library {
         "io" => &["print", "write"],
-        "string" => &["len"],
+        "string" => &["len", "concat", "byte", "slice", "from_int"],
+        "array" => &["new", "len", "push"],
         "shell" => &["shell"],
         _ => &[],
     }

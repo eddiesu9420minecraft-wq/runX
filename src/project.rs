@@ -69,6 +69,16 @@ impl Project {
     pub fn opt(&self) -> OptLevel {
         OptLevel::from_level(self.opt_level).expect("validated")
     }
+
+    /// Output of the debug profile: `build/debug/<file name of build.output>`.
+    pub fn debug_output(&self) -> PathBuf {
+        let name = self
+            .output
+            .file_name()
+            .map(|n| n.to_os_string())
+            .unwrap_or_else(|| self.name.clone().into());
+        self.root.join("build").join("debug").join(name)
+    }
 }
 
 /// 把 TOML 的位元組位移轉成行列（1 起算）。

@@ -158,7 +158,11 @@ fn acceptance_program() {
     assert_eq!(r.stdout, "runX v0.0.3\n0\n1\n2\n3\n4\n3\n1\n3628800\n");
     assert!(!r.compile_log.contains("warning"), "{}", r.compile_log);
     // still a tiny executable (Mach-O pads segments to 4 KiB / 16 KiB pages: ~12 KiB on x86_64, ~49 KiB on ARM64)
-    let limit = if cfg!(target_os = "macos") { 64 * 1024 } else { 8 * 1024 };
+    let limit = if cfg!(target_os = "macos") {
+        64 * 1024
+    } else {
+        8 * 1024
+    };
     assert!(r.size <= limit, "{} bytes", r.size);
 }
 

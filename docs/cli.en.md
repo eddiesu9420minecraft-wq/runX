@@ -13,6 +13,11 @@ runxc is the ahead-of-time native compiler for runX. This page matches `runxc --
 | `runxc run` | Build and run (regardless of `auto_run`); exits with the program's exit code |
 | `runxc clean` | Delete only build artifacts that have a matching runxc SHA-256 record |
 | `runxc check [file.rux] [--message-format json]` | Report errors without generating code |
+| `runxc fmt [FILE.rux…] [--check] [--stdin]` | Format source files (whitespace and indentation only; default: the whole project) (development) |
+| `runxc test [FILTER] [--profile debug\|release]` | Build and run `tests/**/*.rux`; expected output in `.out`, expected exit code in `.code` (development) |
+| `runxc doctor` | Check the linker, debugger and project (development) |
+| `runxc lsp [--stdio]` | Language server for editors, see `docs/editor-integration.md` (development) |
+| `runxc dap` | Debug adapter for editors, see `docs/debugging.md` (development) |
 
 ## Options
 
@@ -24,6 +29,9 @@ runxc is the ahead-of-time native compiler for runX. This page matches `runxc --
 | `--linker <program>` | Linker to use (`link.exe`, `lld-link`, `ld.lld`, `rust-lld`, `cc`, …) |
 | `-O <0\|1\|2>` | Optimization: Cranelift `none` / `speed` / `speed_and_size` (single-file default: 1) |
 | `--no-run` | `build`: compile only, even if `auto_run = true` |
+| `--profile debug\|release`, `--release` | `build` / `run` / `test`: debug = opt-level 0 + PDB / DWARF in `build/debug/`; release = the `runx.toml` settings (default) (development) |
+| `-g` | Single file: generate debug information (development) |
+| `--message-format json` | `check` / `build` / `test` / `fmt` / `doctor`: JSON on stdout (development) |
 | `--verbose` | Show every compilation stage |
 | `--quiet` | Hide compiler logs (errors and program output are kept) |
 | `--debug` | Show detailed debug information |

@@ -1,5 +1,29 @@
 # 變更紀錄
 
+## 未發布（`feat/debugger-lsp` 分支，尚未經人工審核，不是正式版本）
+
+### 語言
+- `const` 常數（頂層常數不佔資料空間；E0230）。
+- 模組與多檔案程式：`--init using "lib/x.rux"`、`x.f()`、`x.NAME`（E0215、E0231、E0232、E0234）。
+- C 互通：`extern "<函式庫或目的檔>" name(...) -> type`（E0235、E0236）。
+- 陣列 `int[]` / `bool[]` / `string[]`、`[a, b]`、`a[i]`（範圍檢查）、`array.new/len/push`（E0237）。
+- 結構 `struct`、`Name(a, b)`、`p.x`、`p.pos.x = v`（E0238）。
+- 字串函式 `string.concat/byte/slice/from_int`。
+
+### 工具
+- Debug / Release 建置（`--profile debug`、`-g`）：Windows 產生 PDB（CodeView），Linux / macOS 產生 DWARF 4（macOS 另產生 `.dSYM`）。
+- `runxc dap`：Windows x64 內建除錯器（Win32 除錯 API＋dbghelp），Linux / macOS 轉接 lldb-dap（gdb 為實驗性）。
+- `runxc lsp`：診斷、懸停、跳到定義、尋找參考、重新命名、自動完成、文件符號、格式化。
+- `runxc fmt`、`runxc test`、`runxc doctor`、`build --message-format json`。
+- 實測效能資料：`docs/benchmark-v0.2.md`。
+
+### 修正
+- `runxc clean` 也會刪除 debug 產物（PDB、`.dSYM`），一樣只刪除有 SHA-256 紀錄且相符的檔案。
+
+### 已知限制
+- runX 不會釋放記憶體（陣列、結構與新字串在程式結束時才回收）。
+- gdb DAP 後端無法在 runX 的靜態執行檔上設定中斷點；請使用 lldb-dap。gdb 不會被自動選用，只有 `RUNX_DAP_BACKEND=gdb` 才會使用（實驗性）。
+
 ## v0.1.0-alpha — 2026-11-28
 
 第一個公開 Alpha 版（開源）。語言功能與 v0.0.3 相同。

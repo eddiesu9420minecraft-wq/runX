@@ -5,6 +5,7 @@
 //!   由各平台唯一的作業系統進入點呼叫。
 //! - 執行期（輸出、結束、Shell）只產生程式實際用到的部分，見 [`runtime`]。
 
+pub mod debuginfo;
 mod runtime;
 
 use std::collections::HashMap;
@@ -12,8 +13,8 @@ use std::str::FromStr;
 
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{
-    AbiParam, Block, Function, GlobalValue, GlobalValueData, InstBuilder, Signature, TrapCode,
-    UserFuncName, Value, types,
+    AbiParam, Block, Function, GlobalValue, GlobalValueData, InstBuilder, Signature, SourceLoc,
+    StackSlot, StackSlotData, StackSlotKind, TrapCode, UserFuncName, Value, types,
 };
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_codegen::{Context, isa};
@@ -24,6 +25,7 @@ use target_lexicon::Triple;
 
 use crate::ir::{GlobalInit, Inst, IrBinOp, IrCmp, IrGlobal, IrModule, IrType, VReg};
 use crate::target::{Arch, Os, Target};
+use crate::types::Elem;
 
 use runtime::Rt;
 
@@ -77,6 +79,16 @@ pub(crate) struct Gen {
     fctx: FunctionBuilderContext,
     target: Target,
     imports: HashMap<&'static str, FuncId>,
+    /// Generate debug information (stack-slot locals, line tables).
+    debug: bool,
+}
+
+/// Machine-code facts of one compiled function (debug builds).
+pub(crate) struct CompiledInfo {
+    pub size: u32,
+    /// (code offset, source-location bits) at every change of location.
+    pub rows: Vec<(u32, u32)>,
+    pub frame: cranelift_codegen::MachBufferFrameLayout,
 }
 
 pub(crate) fn err<E: std::fmt::Debug>(what: &str) -> impl FnOnce(E) -> String + '_ {
@@ -124,7 +136,7 @@ impl Gen {
         id: FuncId,
         sig: Signature,
         body: impl FnOnce(&mut FunctionBuilder, &mut ObjectModule),
-    ) -> Result<(), String> {
+    ) -> Result<Option<CompiledInfo>, String> {
         let cfg = self.module.target_config();
         self.ctx.func = Function::with_name_signature(UserFuncName::user(0, id.as_u32()), sig);
         {
@@ -150,8 +162,40 @@ impl Gen {
         self.module
             .define_function(id, &mut self.ctx)
             .map_err(err("failed to generate machine code"))?;
+        let info = if self.debug {
+            let base = self.ctx.func.params.base_srcloc();
+            let cc = self
+                .ctx
+                .compiled_code()
+                .ok_or("missing compiled code for debug information")?;
+            let mut rows: Vec<(u32, u32)> = Vec::new();
+            for l in cc.buffer.get_srclocs_sorted() {
+                let loc = if l.loc.is_abs() {
+                    l.loc.as_abs()
+                } else {
+                    l.loc.relocate(base)
+                };
+                if loc.is_default() || l.start == l.end {
+                    continue;
+                }
+                if rows.last().map(|r| r.1) != Some(loc.bits()) {
+                    rows.push((l.start, loc.bits()));
+                }
+            }
+            Some(CompiledInfo {
+                size: cc.buffer.data().len() as u32,
+                rows,
+                frame: cc
+                    .buffer
+                    .frame_layout()
+                    .cloned()
+                    .ok_or("missing frame layout for debug information")?,
+            })
+        } else {
+            None
+        };
         self.module.clear_context(&mut self.ctx);
-        Ok(())
+        Ok(info)
     }
 
     /// 唯讀資料；結尾一律補上 NUL（runX 字串的不變式：內容以 NUL 結尾）。
@@ -191,7 +235,13 @@ fn flat(t: IrType) -> &'static [types::Type] {
         IrType::I64 => &[types::I64],
         IrType::Bool => &[types::I8],
         IrType::Str => &[types::I64, types::I64],
+        IrType::Arr(_) | IrType::Struct(_) => &[types::I64],
     }
+}
+
+/// Bytes per array element (a `bool` takes a full word; a string is pointer + length).
+fn stride(e: Elem) -> i64 {
+    if e == Elem::Str { 16 } else { 8 }
 }
 
 /// 自訂函數的符號名稱：加上前綴以免與執行期或系統函式衝突。
@@ -216,6 +266,7 @@ struct BodyCx<'a> {
 impl BodyCx<'_> {
     /// 產生一個函數（或進入點）的本體。`params` 為函數參數（已攤平）；
     /// 回傳控制流程是否已經在最後離開（return），也就是不會再往下執行。
+    #[allow(clippy::too_many_arguments)]
     fn lower(
         &self,
         b: &mut FunctionBuilder,
@@ -224,44 +275,81 @@ impl BodyCx<'_> {
         n_params: usize,
         params: &[Value],
         insts: &[Inst],
-    ) -> bool {
-        // 每個 local 對應 1 個（int、bool）或 2 個（string：指標、長度）Cranelift 變數。
-        // Cranelift 的 SSA 建構器會在 if / while / for 的匯合點自動插入區塊參數（phi）。
+        debug: bool,
+    ) -> (bool, Vec<Option<StackSlot>>) {
+        // Release: each local is 1 (int, bool) or 2 (string: pointer, length) Cranelift
+        // variables; the SSA builder inserts block parameters (phi) at the joins.
+        // Debug: each local lives in its own stack slot for its whole lifetime, so a
+        // debugger always finds the current value at a fixed frame offset.
         let mut param_vals = params.iter().copied();
-        let vars: Vec<Vec<Variable>> = locals
-            .iter()
-            .enumerate()
-            .map(|(i, t)| {
-                flat(*t)
-                    .iter()
-                    .map(|ty| {
-                        let v = b.declare_var(*ty);
-                        let init = if i < n_params {
-                            param_vals.next().expect("parameter count matches")
-                        } else {
-                            b.ins().iconst(*ty, 0)
-                        };
-                        b.def_var(v, init);
-                        v
-                    })
-                    .collect()
-            })
-            .collect();
+        let mut slots = Vec::new();
+        let mut vars: Vec<Store> = Vec::new();
+        for (i, t) in locals.iter().enumerate() {
+            let mut init = |b: &mut FunctionBuilder, ty: types::Type| {
+                if i < n_params {
+                    param_vals.next().expect("parameter count matches")
+                } else {
+                    b.ins().iconst(ty, 0)
+                }
+            };
+            if debug {
+                let size = 8 * flat(*t).len() as u32;
+                let slot = b.create_sized_stack_slot(StackSlotData::new(
+                    StackSlotKind::ExplicitSlot,
+                    size,
+                    3,
+                ));
+                for (k, ty) in flat(*t).iter().enumerate() {
+                    let v = init(b, *ty);
+                    b.ins().stack_store(types::I64, v, slot, 8 * k as i32);
+                }
+                slots.push(Some(slot));
+                vars.push(Store::Slot(slot));
+            } else {
+                slots.push(None);
+                let mut vs = Vec::new();
+                for ty in flat(*t) {
+                    let v = b.declare_var(*ty);
+                    let val = init(b, *ty);
+                    b.def_var(v, val);
+                    vs.push(v);
+                }
+                vars.push(Store::Vars(vs));
+            }
+        }
         let mut st = FnState {
             cx: *self,
             vars,
+            types: locals.to_vec(),
             regs: HashMap::new(),
             loops: Vec::new(),
             data: HashMap::new(),
+            loc: SourceLoc::default(),
         };
-        st.block(b, m, insts)
+        (st.block(b, m, insts), slots)
     }
+}
+
+/// Where a local lives.
+enum Store {
+    /// SSA variables (release builds).
+    Vars(Vec<Variable>),
+    /// A stack slot (debug builds): component `k` at offset `8 * k`.
+    Slot(StackSlot),
+}
+
+/// Source-location bits of a position (see [`debuginfo::loc_bits`]).
+pub(crate) fn srcloc(file: u32, line: u32) -> SourceLoc {
+    SourceLoc::new(debuginfo::loc_bits(file, line))
 }
 
 /// Code generation state of one function.
 struct FnState<'a> {
     cx: BodyCx<'a>,
-    vars: Vec<Vec<Variable>>,
+    vars: Vec<Store>,
+    types: Vec<IrType>,
+    /// Current source location (debug builds).
+    loc: SourceLoc,
     regs: HashMap<VReg, Vec<Value>>,
     /// Innermost loop last: (`continue` target, `break` target).
     loops: Vec<(Block, Block)>,
@@ -280,6 +368,167 @@ impl FnState<'_> {
 
     fn val(&self, r: &VReg) -> Value {
         self.regs[r][0]
+    }
+
+    /// Copy `n` bytes from `src` to `dst`.
+    fn copy_bytes(b: &mut FunctionBuilder, dst: Value, src: Value, n: Value) {
+        let i64t = types::I64;
+        let head = b.create_block();
+        let body = b.create_block();
+        let done = b.create_block();
+        b.append_block_param(head, i64t);
+        let zero = b.ins().iconst(i64t, 0);
+        b.ins().jump(head, &[zero.into()]);
+        b.switch_to_block(head);
+        let k = b.block_params(head)[0];
+        let more = b.ins().icmp(IntCC::SignedLessThan, k, n);
+        b.ins().brif(more, body, &[], done, &[]);
+        b.switch_to_block(body);
+        let s = b.ins().iadd(src, k);
+        let d = b.ins().iadd(dst, k);
+        let byte = b.ins().uload8(i64t, runtime::flags(), s, 0);
+        b.ins().istore8(runtime::flags(), byte, d, 0);
+        let k1 = b.ins().iadd_imm_s(k, 1);
+        b.ins().jump(head, &[k1.into()]);
+        b.switch_to_block(done);
+    }
+
+    /// Fail with "index out of bounds" unless `cond` holds.
+    fn check(&self, b: &mut FunctionBuilder, m: &mut ObjectModule, cond: Value) {
+        let ok = b.create_block();
+        let fail = b.create_block();
+        b.ins().brif(cond, ok, &[], fail, &[]);
+        b.switch_to_block(fail);
+        self.fail_with(
+            b,
+            m,
+            self.cx.rt.index_msg.expect("index message"),
+            runtime::INDEX_MSG.len(),
+        );
+        b.switch_to_block(ok);
+    }
+
+    /// A run-time error: print `msg` to stderr and exit with code 1.
+    fn fail_with(&self, b: &mut FunctionBuilder, m: &mut ObjectModule, msg: DataId, len: usize) {
+        let rt = self.cx.rt;
+        rt.write_data(b, m, STDERR, msg, len);
+        let one = b.ins().iconst(types::I32, 1);
+        rt.exit(b, m, one);
+    }
+
+    fn alloc(&self, b: &mut FunctionBuilder, m: &mut ObjectModule, size: Value) -> Value {
+        let f = m.declare_func_in_func(self.cx.rt.alloc.expect("alloc"), b.func);
+        let c = b.ins().call(f, &[size]);
+        b.inst_results(c)[0]
+    }
+
+    /// A new array header `{ len, cap, data }` with room for `cap` (≥ 1) elements.
+    fn new_array(
+        &self,
+        b: &mut FunctionBuilder,
+        m: &mut ObjectModule,
+        elem: Elem,
+        len: Value,
+        cap: Value,
+    ) -> Value {
+        // More than 2^52 elements cannot exist (and `cap * stride` must not overflow).
+        let too_big = b.ins().icmp_imm_s(IntCC::SignedGreaterThan, cap, 1 << 52);
+        let ok = b.create_block();
+        let fail = b.create_block();
+        b.ins().brif(too_big, fail, &[], ok, &[]);
+        b.switch_to_block(fail);
+        self.fail_with(
+            b,
+            m,
+            self.cx.rt.oom_msg.expect("oom message"),
+            runtime::OOM_MSG.len(),
+        );
+        b.switch_to_block(ok);
+        let hdr_size = b.ins().iconst(types::I64, 24);
+        let hdr = self.alloc(b, m, hdr_size);
+        let bytes = b.ins().imul_imm_s(cap, stride(elem));
+        let data = self.alloc(b, m, bytes);
+        b.ins().store(runtime::flags(), len, hdr, 0);
+        b.ins().store(runtime::flags(), cap, hdr, 8);
+        b.ins().store(runtime::flags(), data, hdr, 16);
+        hdr
+    }
+
+    fn store_elem(b: &mut FunctionBuilder, elem: Elem, addr: Value, vals: &[Value]) {
+        match elem {
+            Elem::Str => {
+                b.ins().store(runtime::flags(), vals[0], addr, 0);
+                b.ins().store(runtime::flags(), vals[1], addr, 8);
+            }
+            _ => {
+                b.ins().store(runtime::flags(), vals[0], addr, 0);
+            }
+        }
+    }
+
+    fn load_elem(b: &mut FunctionBuilder, elem: Elem, addr: Value) -> Vec<Value> {
+        match elem {
+            Elem::Int => vec![b.ins().load(types::I64, runtime::flags(), addr, 0)],
+            Elem::Bool => vec![b.ins().load(types::I8, runtime::flags(), addr, 0)],
+            Elem::Str => vec![
+                b.ins().load(types::I64, runtime::flags(), addr, 0),
+                b.ins().load(types::I64, runtime::flags(), addr, 8),
+            ],
+        }
+    }
+
+    /// Address of `arr[index]` after the bounds check (out of bounds: run-time error).
+    fn elem_addr(
+        &self,
+        b: &mut FunctionBuilder,
+        m: &mut ObjectModule,
+        elem: Elem,
+        arr: Value,
+        index: Value,
+    ) -> Value {
+        let len = b.ins().load(types::I64, runtime::flags(), arr, 0);
+        // Unsigned comparison: a negative index is also out of bounds.
+        let inside = b.ins().icmp(IntCC::UnsignedLessThan, index, len);
+        let ok = b.create_block();
+        let fail = b.create_block();
+        b.ins().brif(inside, ok, &[], fail, &[]);
+        b.switch_to_block(fail);
+        self.fail_with(
+            b,
+            m,
+            self.cx.rt.index_msg.expect("index message"),
+            runtime::INDEX_MSG.len(),
+        );
+        b.switch_to_block(ok);
+        let data = b.ins().load(types::I64, runtime::flags(), arr, 16);
+        let off = b.ins().imul_imm_s(index, stride(elem));
+        b.ins().iadd(data, off)
+    }
+
+    fn load_local(&self, b: &mut FunctionBuilder, local: usize) -> Vec<Value> {
+        match &self.vars[local] {
+            Store::Vars(vs) => vs.iter().map(|v| b.use_var(*v)).collect(),
+            Store::Slot(slot) => flat(self.types[local])
+                .iter()
+                .enumerate()
+                .map(|(k, ty)| b.ins().stack_load(types::I64, *ty, *slot, 8 * k as i32))
+                .collect(),
+        }
+    }
+
+    fn store_local(&self, b: &mut FunctionBuilder, local: usize, vals: &[Value]) {
+        match &self.vars[local] {
+            Store::Vars(vs) => {
+                for (var, val) in vs.iter().zip(vals) {
+                    b.def_var(*var, *val);
+                }
+            }
+            Store::Slot(slot) => {
+                for (k, val) in vals.iter().enumerate() {
+                    b.ins().stack_store(types::I64, *val, *slot, 8 * k as i32);
+                }
+            }
+        }
     }
 
     /// Lower a list of instructions; returns `true` when control has left
@@ -350,13 +599,191 @@ impl FnState<'_> {
                 self.regs.insert(*dst, vec![ptr, len]);
             }
             Inst::LoadLocal { dst, local } => {
-                let vals = self.vars[*local].iter().map(|v| b.use_var(*v)).collect();
+                let vals = self.load_local(b, *local);
                 self.regs.insert(*dst, vals);
             }
             Inst::StoreLocal { local, src } => {
-                for (var, val) in self.vars[*local].iter().zip(&self.regs[src]) {
-                    b.def_var(*var, *val);
+                let vals = self.regs[src].clone();
+                self.store_local(b, *local, &vals);
+            }
+            Inst::StructNew { dst, sid, fields } => {
+                let st = &self.cx.ir.structs[*sid as usize];
+                let (offs, size) = st.layout();
+                let size = b.ins().iconst(i64t, size.max(8));
+                let p = self.alloc(b, m, size);
+                for (k, f) in fields.iter().enumerate() {
+                    for (w, v) in self.regs[f].clone().into_iter().enumerate() {
+                        b.ins()
+                            .store(runtime::flags(), v, p, offs[k] + 8 * w as i32);
+                    }
                 }
+                self.regs.insert(*dst, vec![p]);
+            }
+            Inst::FieldGet {
+                dst,
+                sid,
+                base,
+                field,
+            } => {
+                let st = &self.cx.ir.structs[*sid as usize];
+                let (offs, _) = st.layout();
+                let p = self.val(base);
+                let vals = flat(st.fields[*field].1)
+                    .iter()
+                    .enumerate()
+                    .map(|(w, ty)| {
+                        b.ins()
+                            .load(*ty, runtime::flags(), p, offs[*field] + 8 * w as i32)
+                    })
+                    .collect();
+                self.regs.insert(*dst, vals);
+            }
+            Inst::FieldSet {
+                sid,
+                base,
+                field,
+                value,
+            } => {
+                let (offs, _) = self.cx.ir.structs[*sid as usize].layout();
+                let p = self.val(base);
+                for (w, v) in self.regs[value].clone().into_iter().enumerate() {
+                    b.ins()
+                        .store(runtime::flags(), v, p, offs[*field] + 8 * w as i32);
+                }
+            }
+            Inst::ArrayNew { dst, elem, items } => {
+                let n = b.ins().iconst(i64t, items.len() as i64);
+                let cap = b.ins().iconst(i64t, items.len().max(1) as i64);
+                let arr = self.new_array(b, m, *elem, n, cap);
+                let data = b.ins().load(i64t, runtime::flags(), arr, 16);
+                for (k, it) in items.iter().enumerate() {
+                    let addr = b.ins().iadd_imm_s(data, k as i64 * stride(*elem));
+                    let vals = self.regs[it].clone();
+                    Self::store_elem(b, *elem, addr, &vals);
+                }
+                self.regs.insert(*dst, vec![arr]);
+            }
+            Inst::ArrayFill {
+                dst,
+                elem,
+                count,
+                value,
+            } => {
+                let n = self.val(count);
+                let neg = b.ins().icmp_imm_s(IntCC::SignedLessThan, n, 0);
+                let ok = b.create_block();
+                let fail = b.create_block();
+                b.ins().brif(neg, fail, &[], ok, &[]);
+                b.switch_to_block(fail);
+                self.fail_with(
+                    b,
+                    m,
+                    rt.neg_size_msg.expect("size message"),
+                    runtime::NEG_SIZE_MSG.len(),
+                );
+                b.switch_to_block(ok);
+                let one = b.ins().iconst(i64t, 1);
+                let small = b.ins().icmp(IntCC::SignedLessThan, n, one);
+                let cap = b.ins().select(small, one, n);
+                let arr = self.new_array(b, m, *elem, n, cap);
+                let data = b.ins().load(i64t, runtime::flags(), arr, 16);
+                // for k in 0..n: data[k] = value
+                let head = b.create_block();
+                let body = b.create_block();
+                let exit = b.create_block();
+                b.append_block_param(head, i64t);
+                let zero = b.ins().iconst(i64t, 0);
+                b.ins().jump(head, &[zero.into()]);
+                b.switch_to_block(head);
+                let k = b.block_params(head)[0];
+                let more = b.ins().icmp(IntCC::SignedLessThan, k, n);
+                b.ins().brif(more, body, &[], exit, &[]);
+                b.switch_to_block(body);
+                let off = b.ins().imul_imm_s(k, stride(*elem));
+                let addr = b.ins().iadd(data, off);
+                let vals = self.regs[value].clone();
+                Self::store_elem(b, *elem, addr, &vals);
+                let k1 = b.ins().iadd_imm_s(k, 1);
+                b.ins().jump(head, &[k1.into()]);
+                b.switch_to_block(exit);
+                self.regs.insert(*dst, vec![arr]);
+            }
+            Inst::ArrayGet {
+                dst,
+                elem,
+                arr,
+                index,
+            } => {
+                let (a, i) = (self.val(arr), self.val(index));
+                let addr = self.elem_addr(b, m, *elem, a, i);
+                let vals = Self::load_elem(b, *elem, addr);
+                self.regs.insert(*dst, vals);
+            }
+            Inst::ArraySet {
+                elem,
+                arr,
+                index,
+                value,
+            } => {
+                let (a, i) = (self.val(arr), self.val(index));
+                let addr = self.elem_addr(b, m, *elem, a, i);
+                let vals = self.regs[value].clone();
+                Self::store_elem(b, *elem, addr, &vals);
+            }
+            Inst::ArrayLen { dst, arr } => {
+                let a = self.val(arr);
+                let len = b.ins().load(i64t, runtime::flags(), a, 0);
+                self.regs.insert(*dst, vec![len]);
+            }
+            Inst::ArrayPush { elem, arr, value } => {
+                let a = self.val(arr);
+                let len = b.ins().load(i64t, runtime::flags(), a, 0);
+                let cap = b.ins().load(i64t, runtime::flags(), a, 8);
+                let full = b.ins().icmp(IntCC::Equal, len, cap);
+                let grow = b.create_block();
+                let store = b.create_block();
+                b.ins().brif(full, grow, &[], store, &[]);
+                // Grow: twice the capacity, copy the elements word by word.
+                b.switch_to_block(grow);
+                let new_cap = b.ins().imul_imm_s(cap, 2);
+                let bytes = b.ins().imul_imm_s(new_cap, stride(*elem));
+                let new_data = self.alloc(b, m, bytes);
+                let old_data = b.ins().load(i64t, runtime::flags(), a, 16);
+                let words = b.ins().imul_imm_s(len, stride(*elem) / 8);
+                let head = b.create_block();
+                let body = b.create_block();
+                let done = b.create_block();
+                b.append_block_param(head, i64t);
+                let zero = b.ins().iconst(i64t, 0);
+                b.ins().jump(head, &[zero.into()]);
+                b.switch_to_block(head);
+                let k = b.block_params(head)[0];
+                let more = b.ins().icmp(IntCC::SignedLessThan, k, words);
+                b.ins().brif(more, body, &[], done, &[]);
+                b.switch_to_block(body);
+                let off = b.ins().imul_imm_s(k, 8);
+                let src = b.ins().iadd(old_data, off);
+                let dst_p = b.ins().iadd(new_data, off);
+                let w = b.ins().load(i64t, runtime::flags(), src, 0);
+                b.ins().store(runtime::flags(), w, dst_p, 0);
+                let k1 = b.ins().iadd_imm_s(k, 1);
+                b.ins().jump(head, &[k1.into()]);
+                b.switch_to_block(done);
+                b.ins().store(runtime::flags(), new_data, a, 16);
+                b.ins().store(runtime::flags(), new_cap, a, 8);
+                b.ins().jump(store, &[]);
+                b.switch_to_block(store);
+                let data = b.ins().load(i64t, runtime::flags(), a, 16);
+                let off = b.ins().imul_imm_s(len, stride(*elem));
+                let addr = b.ins().iadd(data, off);
+                let vals = self.regs[value].clone();
+                Self::store_elem(b, *elem, addr, &vals);
+                let len1 = b.ins().iadd_imm_s(len, 1);
+                b.ins().store(runtime::flags(), len1, a, 0);
+            }
+            Inst::Line { line, file, .. } => {
+                self.loc = srcloc(*file as u32, *line);
+                b.set_srcloc(self.loc);
             }
             Inst::LoadGlobal { dst, global } => {
                 let addr = self.addr(b, m, self.cx.globals[*global]);
@@ -444,8 +871,107 @@ impl FnState<'_> {
             Inst::StrLen { dst, src } => {
                 self.regs.insert(*dst, vec![self.regs[src][1]]);
             }
+            Inst::StrConcat { dst, a, b: bb } => {
+                let (pa, la) = (self.regs[a][0], self.regs[a][1]);
+                let (pb, lb) = (self.regs[bb][0], self.regs[bb][1]);
+                let len = b.ins().iadd(la, lb);
+                // The memory is zero-filled, so the result ends with NUL.
+                let size = b.ins().iadd_imm_s(len, 1);
+                let p = self.alloc(b, m, size);
+                Self::copy_bytes(b, p, pa, la);
+                let second = b.ins().iadd(p, la);
+                Self::copy_bytes(b, second, pb, lb);
+                self.regs.insert(*dst, vec![p, len]);
+            }
+            Inst::StrByte { dst, src, index } => {
+                let (p, len) = (self.regs[src][0], self.regs[src][1]);
+                let i = self.val(index);
+                let inside = b.ins().icmp(IntCC::UnsignedLessThan, i, len);
+                self.check(b, m, inside);
+                let at = b.ins().iadd(p, i);
+                let v = b.ins().uload8(i64t, runtime::flags(), at, 0);
+                self.regs.insert(*dst, vec![v]);
+            }
+            Inst::StrSlice {
+                dst,
+                src,
+                start,
+                end,
+            } => {
+                let (p, len) = (self.regs[src][0], self.regs[src][1]);
+                let (s0, e0) = (self.val(start), self.val(end));
+                // 0 <= start <= end <= len (unsigned compares reject negatives).
+                let a_ok = b.ins().icmp(IntCC::UnsignedLessThanOrEqual, s0, e0);
+                let b_ok = b.ins().icmp(IntCC::UnsignedLessThanOrEqual, e0, len);
+                let ok = b.ins().band(a_ok, b_ok);
+                self.check(b, m, ok);
+                let n = b.ins().isub(e0, s0);
+                let size = b.ins().iadd_imm_s(n, 1);
+                let out = self.alloc(b, m, size);
+                let from = b.ins().iadd(p, s0);
+                Self::copy_bytes(b, out, from, n);
+                self.regs.insert(*dst, vec![out, n]);
+            }
+            Inst::IntToStr { dst, src } => {
+                // Digits are written backwards into a 24-byte buffer, then copied.
+                let v = self.val(src);
+                let size = b.ins().iconst(i64t, 24);
+                let buf = self.alloc(b, m, size);
+                let neg = b.ins().icmp_imm_s(IntCC::SignedLessThan, v, 0);
+                // |v| as unsigned (i64::MIN stays 2^63, which is correct unsigned).
+                let negv = b.ins().ineg(v);
+                let mag = b.ins().select(neg, negv, v);
+                let head = b.create_block();
+                let body = b.create_block();
+                let done = b.create_block();
+                b.append_block_param(head, i64t); // remaining value
+                b.append_block_param(head, i64t); // write position
+                b.append_block_param(done, i64t); // first digit
+                let pos0 = b.ins().iconst(i64t, 23);
+                b.ins().jump(head, &[mag.into(), pos0.into()]);
+                b.switch_to_block(head);
+                let (x, pos) = (b.block_params(head)[0], b.block_params(head)[1]);
+                b.ins().jump(body, &[]);
+                b.switch_to_block(body);
+                let q = b.ins().udiv_imm_u(x, 10);
+                let q10 = b.ins().imul_imm_s(q, 10);
+                let digit = b.ins().isub(x, q10);
+                let ch = b.ins().iadd_imm_s(digit, b'0' as i64);
+                let pos1 = b.ins().iadd_imm_s(pos, -1);
+                let at = b.ins().iadd(buf, pos1);
+                b.ins().istore8(runtime::flags(), ch, at, 0);
+                let more = b.ins().icmp_imm_s(IntCC::NotEqual, q, 0);
+                b.ins()
+                    .brif(more, head, &[q.into(), pos1.into()], done, &[pos1.into()]);
+                b.switch_to_block(done);
+                let mut first = b.block_params(done)[0];
+                let sign = b.create_block();
+                let fin = b.create_block();
+                b.append_block_param(fin, i64t);
+                b.ins().brif(neg, sign, &[], fin, &[first.into()]);
+                b.switch_to_block(sign);
+                let p2 = b.ins().iadd_imm_s(first, -1);
+                let at = b.ins().iadd(buf, p2);
+                let minus = b.ins().iconst(i64t, b'-' as i64);
+                b.ins().istore8(runtime::flags(), minus, at, 0);
+                b.ins().jump(fin, &[p2.into()]);
+                b.switch_to_block(fin);
+                first = b.block_params(fin)[0];
+                let ptr = b.ins().iadd(buf, first);
+                let end = b.ins().iconst(i64t, 23);
+                let len = b.ins().isub(end, first);
+                self.regs.insert(*dst, vec![ptr, len]);
+            }
             Inst::Call { dst, func, args } => {
-                let argv: Vec<Value> = args.iter().flat_map(|a| self.regs[a].clone()).collect();
+                let external = self.cx.ir.functions[*func].external.is_some();
+                let argv: Vec<Value> = args
+                    .iter()
+                    .flat_map(|a| {
+                        let v = &self.regs[a];
+                        // A string goes to C as its (NUL-terminated) pointer only.
+                        if external { v[..1].to_vec() } else { v.clone() }
+                    })
+                    .collect();
                 let f = m.declare_func_in_func(self.cx.funcs[*func], b.func);
                 let call = b.ins().call(f, &argv);
                 if let Some(d) = dst {
@@ -507,9 +1033,13 @@ impl FnState<'_> {
                 let header = b.create_block();
                 let body_b = b.create_block();
                 let exit = b.create_block();
+                let loop_loc = self.loc;
                 b.ins().jump(header, &[]);
                 // The condition is recomputed at the top of every iteration.
                 b.switch_to_block(header);
+                if !loop_loc.is_default() {
+                    b.set_srcloc(loop_loc);
+                }
                 self.block(b, m, cond_body);
                 match cond {
                     Some(c) => {
@@ -536,7 +1066,7 @@ impl FnState<'_> {
             } => {
                 // start / end were evaluated once, before the loop.
                 let (s, e) = (self.val(start), self.val(end));
-                let counter = self.vars[*var][0];
+                let loop_loc = self.loc;
                 let body_b = b.create_block();
                 let latch = b.create_block();
                 let exit = b.create_block();
@@ -546,7 +1076,7 @@ impl FnState<'_> {
                     IntCC::SignedLessThan
                 };
                 let enter = b.ins().icmp(cc, s, e);
-                b.def_var(counter, s);
+                self.store_local(b, *var, &[s]);
                 b.ins().brif(enter, body_b, &[], exit, &[]);
 
                 b.switch_to_block(body_b);
@@ -559,19 +1089,22 @@ impl FnState<'_> {
                 // `continue` lands here. The counter is compared before it is
                 // incremented, so `..=i64::MAX` ends without overflowing.
                 b.switch_to_block(latch);
-                let i = b.use_var(counter);
+                if !loop_loc.is_default() {
+                    b.set_srcloc(loop_loc);
+                }
+                let i = self.load_local(b, *var)[0];
                 if *inclusive {
                     let step = b.create_block();
                     let done = b.ins().icmp(IntCC::Equal, i, e);
                     b.ins().brif(done, exit, &[], step, &[]);
                     b.switch_to_block(step);
                     let next = b.ins().iadd_imm_s(i, 1);
-                    b.def_var(counter, next);
+                    self.store_local(b, *var, &[next]);
                     b.ins().jump(body_b, &[]);
                 } else {
                     // i < end, so i + 1 <= i64::MAX.
                     let next = b.ins().iadd_imm_s(i, 1);
-                    b.def_var(counter, next);
+                    self.store_local(b, *var, &[next]);
                     let more = b.ins().icmp(IntCC::SignedLessThan, next, e);
                     b.ins().brif(more, body_b, &[], exit, &[]);
                 }
@@ -606,6 +1139,8 @@ pub(crate) struct Uses {
     pub str_eq: bool,
     pub shell: bool,
     pub exit_on_failure: bool,
+    /// Arrays: heap allocation and bounds checks.
+    pub alloc: bool,
 }
 
 impl Uses {
@@ -627,6 +1162,16 @@ impl Uses {
                 Inst::StrEq { .. } => u.str_eq = true,
                 Inst::Shell { .. } => u.shell = true,
                 Inst::ExitOnFailure { .. } => u.exit_on_failure = true,
+                Inst::StructNew { .. }
+                | Inst::StrConcat { .. }
+                | Inst::StrByte { .. }
+                | Inst::StrSlice { .. }
+                | Inst::IntToStr { .. }
+                | Inst::ArrayNew { .. }
+                | Inst::ArrayFill { .. }
+                | Inst::ArrayGet { .. }
+                | Inst::ArraySet { .. }
+                | Inst::ArrayPush { .. } => u.alloc = true,
                 _ => {}
             }
         }
@@ -634,11 +1179,11 @@ impl Uses {
     }
 
     pub fn write_all(&self) -> bool {
-        self.write_str || self.write_i64 || self.div || self.rem || self.shell
+        self.write_str || self.write_i64 || self.div || self.rem || self.shell || self.alloc
     }
 
     pub fn exit(&self) -> bool {
-        self.div || self.rem || self.exit_on_failure
+        self.div || self.rem || self.exit_on_failure || self.alloc
     }
 }
 
@@ -677,11 +1222,30 @@ impl Gen {
 
 /// 將 IR 編譯成指定目標的目的檔位元組。
 pub fn compile_object(ir: &IrModule, target: Target, opt: OptLevel) -> Result<Vec<u8>, String> {
+    compile_object_with(ir, target, opt, None)
+}
+
+/// Like [`compile_object`]; with `debug`, every local lives in a stack slot, frame
+/// pointers are kept, and DWARF (ELF / Mach-O) or CodeView (COFF) debug information
+/// describing `debug`'s source file is added to the object file.
+pub fn compile_object_with(
+    ir: &IrModule,
+    target: Target,
+    opt: OptLevel,
+    debug: Option<&debuginfo::DebugSource>,
+) -> Result<Vec<u8>, String> {
     let triple = Triple::from_str(target.triple()).map_err(err("invalid target triple"))?;
     let mut flags = settings::builder();
     flags
         .set("opt_level", opt.cranelift_name())
         .map_err(err("invalid Cranelift setting"))?;
+    if debug.is_some() {
+        // A debugger walks the stack through the frame-pointer chain and finds
+        // locals relative to the frame pointer.
+        flags
+            .set("preserve_frame_pointers", "true")
+            .map_err(err("invalid Cranelift setting"))?;
+    }
     // macOS 要求位置無關程式碼；Windows 與 Linux（靜態連結）使用絕對位址即可。
     flags
         .set(
@@ -705,7 +1269,10 @@ pub fn compile_object(ir: &IrModule, target: Target, opt: OptLevel) -> Result<Ve
         fctx: FunctionBuilderContext::new(),
         target,
         imports: HashMap::new(),
+        debug: false,
     };
+    let want_debug = debug.is_some();
+    let mut fdebug: Vec<debuginfo::FuncDebug> = Vec::new();
 
     let uses = Uses::scan(ir);
     let rt = runtime::build(&mut g, uses)?;
@@ -726,6 +1293,26 @@ pub fn compile_object(ir: &IrModule, target: Target, opt: OptLevel) -> Result<Ve
     let mut funcs = Vec::new();
     let mut sigs = Vec::new();
     for (i, f) in ir.functions.iter().enumerate() {
+        if let Some(x) = &f.external {
+            // C ABI: int = int64_t, bool = 8-bit bool, string = const char* (runX
+            // strings always end with NUL, so only the pointer is passed).
+            let params: Vec<types::Type> = f
+                .params
+                .iter()
+                .map(|t| {
+                    if *t == IrType::Bool {
+                        types::I8
+                    } else {
+                        types::I64
+                    }
+                })
+                .collect();
+            let rets: Vec<types::Type> = f.ret.map(flat).unwrap_or(&[]).to_vec();
+            let sig = g.sig(&params, &rets);
+            funcs.push(g.declare(&x.symbol, Linkage::Import, &sig)?);
+            sigs.push(sig);
+            continue;
+        }
         let params: Vec<types::Type> = f.params.iter().flat_map(|t| flat(*t)).copied().collect();
         let rets: Vec<types::Type> = f.ret.map(flat).unwrap_or(&[]).to_vec();
         let sig = g.sig(&params, &rets);
@@ -739,13 +1326,31 @@ pub fn compile_object(ir: &IrModule, target: Target, opt: OptLevel) -> Result<Ve
         globals: &globals,
         ir,
     };
+    g.debug = want_debug;
     for (i, f) in ir.functions.iter().enumerate() {
-        g.define(funcs[i], sigs[i].clone(), |b, m| {
+        if f.external.is_some() {
+            continue;
+        }
+        let mut slots = Vec::new();
+        let info = g.define(funcs[i], sigs[i].clone(), |b, m| {
             let entry = b.create_block();
             b.append_block_params_for_function_params(entry);
             b.switch_to_block(entry);
+            if want_debug {
+                b.set_srcloc(srcloc(debuginfo::PROLOGUE_FILE, f.line));
+            }
             let params = b.block_params(entry).to_vec();
-            if !cx.lower(b, m, &f.locals, f.params.len(), &params, &f.body) {
+            let (left, s) = cx.lower(
+                b,
+                m,
+                &f.locals,
+                f.params.len(),
+                &params,
+                &f.body,
+                want_debug,
+            );
+            slots = s;
+            if !left {
                 if f.ret.is_none() {
                     b.ins().return_(&[]);
                 } else {
@@ -755,6 +1360,19 @@ pub fn compile_object(ir: &IrModule, target: Target, opt: OptLevel) -> Result<Ve
                 }
             }
         })?;
+        if let Some(info) = info {
+            fdebug.push(debuginfo::FuncDebug::new(
+                funcs[i],
+                f.name.clone(),
+                f.line,
+                f.params.len(),
+                f.ret,
+                &f.locals,
+                &f.local_names,
+                &slots,
+                info,
+            ));
+        }
     }
 
     // runx_main(arg) -> i32：依序執行所有 --run 與 --main。
@@ -762,10 +1380,15 @@ pub fn compile_object(ir: &IrModule, target: Target, opt: OptLevel) -> Result<Ve
     let main_sig = g.sig(&[types::I64], &[types::I32]);
     let main = g.declare("runx_main", Linkage::Export, &main_sig)?;
     let os = target.os;
-    g.define(main, main_sig, |b, m| {
+    let main_line = first_line(&ir.body);
+    let mut main_slots = Vec::new();
+    let main_info = g.define(main, main_sig, |b, m| {
         let entry = b.create_block();
         b.append_block_params_for_function_params(entry);
         b.switch_to_block(entry);
+        if want_debug {
+            b.set_srcloc(srcloc(debuginfo::PROLOGUE_FILE, main_line));
+        }
         let arg = b.block_params(entry)[0];
         if let Some(envp) = rt.envp {
             let envp_val = match os {
@@ -782,11 +1405,27 @@ pub fn compile_object(ir: &IrModule, target: Target, opt: OptLevel) -> Result<Ve
             let addr = b.ins().symbol_value(types::I64, gv);
             b.ins().store(runtime::flags(), envp_val, addr, 0);
         }
-        if !cx.lower(b, m, &ir.locals, 0, &[], &ir.body) {
+        let (left, s) = cx.lower(b, m, &ir.locals, 0, &[], &ir.body, want_debug);
+        main_slots = s;
+        if !left {
             let zero = b.ins().iconst(types::I32, 0);
             b.ins().return_(&[zero]);
         }
     })?;
+    if let Some(info) = main_info {
+        fdebug.push(debuginfo::FuncDebug::new(
+            main,
+            "runx_main".to_string(),
+            main_line,
+            0,
+            None,
+            &ir.locals,
+            &ir.local_names,
+            &main_slots,
+            info,
+        ));
+    }
+    g.debug = false;
 
     runtime::entry(&mut g, rt, main)?;
 
@@ -794,9 +1433,35 @@ pub fn compile_object(ir: &IrModule, target: Target, opt: OptLevel) -> Result<Ve
     if target.os == Os::Linux {
         runtime::patch_linux_stubs(&mut product, target.arch, rt, main)?;
     }
+    if let Some(src) = debug {
+        let gdebug: Vec<debuginfo::GlobalDebug> = ir
+            .globals
+            .iter()
+            .zip(&globals)
+            .map(|(gl, id)| debuginfo::GlobalDebug {
+                name: gl.name.clone(),
+                ty: gl.ty,
+                symbol: product.data_symbol(*id),
+            })
+            .collect();
+        debuginfo::emit(&mut product, target, src, &fdebug, &gdebug, &ir.structs)?;
+    }
     product
         .emit()
         .map_err(err("failed to write the object file"))
+}
+
+/// The line of the first statement (for the prologue of the entry point).
+fn first_line(body: &[Inst]) -> u32 {
+    let mut line = 1;
+    let mut found = false;
+    crate::ir::walk(body, &mut |i| {
+        if let (false, Inst::Line { line: l, .. }) = (found, i) {
+            line = *l;
+            found = true;
+        }
+    });
+    line
 }
 
 /// 呼叫後不會返回的函式（exit）之後，用 trap 結束目前的區塊。

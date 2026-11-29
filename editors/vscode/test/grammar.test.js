@@ -131,3 +131,22 @@ test('runX v0.0.3 control flow highlighting', { skip: !vsctm }, async () => {
     assert.ok(!has(t, kw, 'entity.name.function.declaration.runx'), kw);
   }
 });
+
+test('runX v0.2 keywords: const, extern, struct, arrays', { skip: !vsctm }, async () => {
+  const g = await loadGrammar('runx.tmLanguage.json', 'source.runx');
+  const t = tokenize(
+    g,
+    'const int MAX = 10\nextern "kernel32" GetTickCount64() -> int\nstruct Point {\n    int x\n}\n--main\n    int[] xs = [1, 2]\n    io.print(array.len(xs))\n--end\n'
+  );
+  for (const [text, scope] of [
+    ['const', 'storage.modifier.runx'],
+    ['extern', 'storage.modifier.runx'],
+    ['struct', 'storage.type.struct.runx'],
+    ['Point', 'entity.name.type.struct.runx'],
+    ['array', 'support.class.library.runx'],
+    ['len', 'support.function.library.runx'],
+    ['[', 'punctuation.section.brackets.runx'],
+  ]) {
+    assert.ok(has(t, text, scope), `${text} should be ${scope}: ${JSON.stringify(t)}`);
+  }
+});

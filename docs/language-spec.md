@@ -1,6 +1,6 @@
-# runX 語言規格（v0.0.3）
+# runX 語言規格（v0.0.3 + v0.2 開發中功能）
 
-本文件描述 runX v0.0.3 實際實作的語法與語意。除了 `--init` 與 `using` 之外，語法仍可能在之後的版本調整。
+本文件描述 runX 實際實作的語法與語意。第 1–13 節是 v0.0.3 的語言；第 14 節是 `feat/debugger-lsp` 分支新增、**尚未發布**的功能（常數、模組、C 互通、陣列、結構、字串函式）。除了 `--init` 與 `using` 之外，語法仍可能在之後的版本調整。
 
 ## 1. 原始碼
 
@@ -328,6 +328,7 @@ for i in 1..=10 {     // 1 到 10
 | E0109 | 函數或區塊缺少 `}` |
 | E0110 | 比較運算子連鎖使用（`a < b < c`） |
 | E0111 | `else` 沒有對應的 `if` |
+| E0112 | 巢狀太深（超過 256 層括號、一元運算子或區塊）或單一運算式超過 10 000 個運算子（開發中） |
 | E0201 | 未知的函式庫 |
 | E0202 | 函式庫重複載入 |
 | E0203 | 函式庫尚未載入 |
@@ -356,6 +357,15 @@ for i in 1..=10 {     // 1 到 10
 | E0227 | 全域變數的常數初始值除以 0 |
 | E0228 | 全域變數重複宣告 |
 | E0229 | 保留給未來的函式庫（`ui`：Rust 原生 UI Runtime，尚未提供；見 `docs/ui-runtime.md`） |
+| E0215 | 不存在的欄位或模組成員（`p.w`、`util.x`），或對非結構值取欄位 |
+| E0230 | 指定給常數（`const`） |
+| E0231 | 模組檔案含有 `--main` 或 `--run` |
+| E0232 | 找不到或無法讀取模組檔案（路徑相對於引用它的檔案） |
+| E0234 | 無效或重複的模組名稱（檔名必須是識別字，且不能是標準函式庫名稱） |
+| E0235 | 無效的 `extern` 符號名稱或空的函式庫名稱 |
+| E0236 | `extern` 函式不能回傳 `string` |
+| E0237 | 無法推斷空陣列 `[]` 的元素型別（請用 `array.new(0, 值)`） |
+| E0238 | 沒有任何欄位的結構 |
 | E0300 | `runx.toml` 設定錯誤（`runxc check --message-format json`） |
 | W0001 | 已淘汰的 `--run` … `--end` 區塊 |
 | W0002 | 無法到達的程式碼（`return`、`break`、`continue` 之後，或每個分支都已離開的 `if` 之後） |
@@ -366,3 +376,96 @@ for i in 1..=10 {     // 1 到 10
 - 除以 0、`%` 0：結束碼 1。
 - `--run shell(…)` 失敗：子程序的結束碼（啟動失敗為 127）。
 - 堆疊溢位：由作業系統結束（見 7.1）。
+
+## 14. v0.2 新功能（開發中，尚未發布）
+
+以下功能只在 `feat/debugger-lsp` 分支，每一項都有端對端測試（`tests/e2e_v004.rs`）。
+
+### 14.1 常數 `const`
+
+```text
+const_global := "const" TYPE IDENT "=" expr NL      （頂層）
+const_local  := "const" TYPE IDENT "=" expr         （函數或 --main 內）
+```
+
+- 頂層常數的初始值必須是編譯期常數（與全域變數相同的規則，E0226 / E0227）；每次使用都直接替換成它的值，**不佔任何資料空間**。
+- 區域常數是唯讀的區域變數（值可以在執行期計算）。
+- 指定給常數是 E0230；同名的頂層常數或全域變數是 E0228；區域變數可以遮蔽頂層常數。
+- `const` 成為關鍵字。
+
+### 14.2 模組與多檔案程式
+
+```rux
+--init using io
+--init using "lib/geometry.rux"
+```
+
+- `--init using "<路徑>.rux"` 載入一個 runX 模組；路徑相對於**寫這行的檔案**。模組名稱是檔名（`lib/geometry.rux` → `geometry`）。
+- 使用：`geometry.area(3, 4)`（函數）、`geometry.SIDE`（常數或全域變數，唯讀）。
+- 每個檔案有自己的命名空間：兩個模組可以有同名函數。模組可以再引用其他模組；循環引用可以，每個檔案只載入一次。
+- 模組只定義函數、常數、全域變數、結構與 `extern`，不能有 `--main` / `--run`（E0231）。
+- 錯誤訊息、除錯資訊（PDB / DWARF 行號表）、除錯器與 LSP 都會指向正確的檔案。
+- 限制：結構型別不能跨模組使用（模組的結構只在模組內可見）；不能從外部直接指定模組的全域變數（請透過模組的函數）。
+
+### 14.3 C 函式互通 `extern`
+
+```rux
+extern "kernel32" GetTickCount64() -> int
+extern "native/mathlib.obj" add3(int a, int b, int c) -> int
+```
+
+- 語法：`extern "<函式庫或目的檔>" <C 符號>(<參數>) -> <回傳型別>`（頂層）。呼叫方式與一般函數相同，使用目標平台的 C 呼叫慣例。
+- 型別對應：`int` ↔ `int64_t`（`long long`）、`bool` ↔ C `bool`、`string` → `const char*`（runX 字串一定以 NUL 結尾，只傳指標）。不能回傳 `string`（E0236）。
+- 字串以 `.o`、`.obj`、`.a`、`.lib` 結尾時是檔案（相對於宣告它的 `.rux` 檔），會交給連結器；找不到時建置失敗。其他名稱是函式庫：Windows 連結 `<名稱>.lib`（`kernel32` 已預設連結），Linux / macOS 傳 `-l<名稱>`。
+- 注意：C 的 `int` 是 32 位元，請使用 `long long` / `int64_t` 參數與回傳值。Linux 的 runX 程式是不依賴 libc 的靜態執行檔，需要 libc 的 C 函式無法在 Linux 直接使用。
+- 呼叫 C 函式不受 runX 的安全檢查保護（記憶體錯誤由 C 程式碼負責）。
+
+### 14.4 陣列
+
+```rux
+--init using array
+--main
+    int[] xs = [5, 3, 9]
+    xs[0] += 1
+    array.push(xs, 7)
+    io.print(array.len(xs))
+--end
+```
+
+- 型別：`int[]`、`bool[]`、`string[]`（元素只能是基本型別）。可以當變數、參數、回傳值與結構欄位的型別。
+- 建立：字面值 `[a, b, c]`（元素型別必須相同；空的 `[]` 是 E0237）或 `array.new(數量, 值)`。
+- `xs[i]` 讀取、`xs[i] = v` 與 `xs[i] op= v`（索引只計算一次）。**每次存取都檢查範圍**：越界時輸出 `runX runtime error: index out of bounds` 並以 1 結束。`array.new` 的數量為負時是 `negative array size`。
+- `array.len(a)`、`array.push(a, v)`（容量不足時加倍）需要 `--init using array`。
+- **參考語意**：`int[] b = a` 之後 `b` 與 `a` 是同一個陣列；傳給函數的陣列可以在函數內修改。`==` 不能比較陣列（E0211），`io.print` 不能直接輸出陣列。
+- 記憶體：Windows 使用 `HeapAlloc`、Linux 使用 `mmap` 配置區（不需要 libc）、macOS 使用 `calloc`。**runX 目前不會釋放記憶體**（程式結束時由作業系統回收）；記憶體不足時輸出 `out of memory` 並以 1 結束。
+
+### 14.5 結構
+
+```rux
+struct Point {
+    int x
+    int y
+}
+
+--main
+    Point p = Point(1, 2)
+    p.x += 10
+--end
+```
+
+- `struct <名稱> {` 每行一個 `<型別> <欄位>` `}`（頂層）。欄位可以是任何型別：`int`、`bool`、`string`、陣列、其他結構。
+- 建立：`Point(1, 2)`，依宣告順序提供每個欄位（數量 E0205、型別 E0206）。
+- 讀寫：`p.x`、`p.pos.x`、`ps.items[0]`、`p.x = v`、`p.x op= v`。不存在的欄位是 E0215。
+- 與陣列一樣是**參考語意**；不能用 `==` 比較（E0211），也不能直接 `io.print`。沒有欄位的結構是 E0238。
+- `struct` 成為關鍵字；結構名稱不能與函數同名（E0213）。
+
+### 14.6 字串函式（`--init using string`）
+
+| 函式 | 說明 |
+| --- | --- |
+| `string.concat(a, b)` | 新字串 `a` 後接 `b` |
+| `string.byte(s, i)` | 第 `i` 個位元組（0–255），越界是執行期錯誤 |
+| `string.slice(s, start, end)` | 位元組 `start..end` 的新字串；需 `0 ≤ start ≤ end ≤ len`，否則執行期錯誤 |
+| `string.from_int(n)` | `n` 的十進位文字（含 int 最小值） |
+
+所有索引都以 UTF-8 **位元組**計算。

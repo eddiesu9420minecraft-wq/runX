@@ -22,6 +22,9 @@ use super::{Gen, STDERR, STDOUT, Uses, err, unreachable_after_call};
 use crate::target::{Arch, Os};
 
 const SHELL_FAIL_MSG: &[u8] = b"runX runtime error: failed to start shell\n";
+pub(crate) const INDEX_MSG: &[u8] = b"runX runtime error: index out of bounds\n";
+pub(crate) const NEG_SIZE_MSG: &[u8] = b"runX runtime error: negative array size\n";
+pub(crate) const OOM_MSG: &[u8] = b"runX runtime error: out of memory\n";
 
 /// 一般用途的記憶體存取旗標（已對齊、不會失敗）。
 pub(crate) fn flags() -> MemFlagsData {
@@ -57,6 +60,11 @@ pub(crate) struct Rt {
     pub newline: Option<DataId>,
     /// Linux / macOS：環境變數陣列指標（Shell 需要）
     pub envp: Option<DataId>,
+    /// `__runx_alloc(size) -> ptr`: zeroed heap memory (exits on out of memory).
+    pub alloc: Option<FuncId>,
+    pub index_msg: Option<DataId>,
+    pub neg_size_msg: Option<DataId>,
+    pub oom_msg: Option<DataId>,
     console: Option<WinConsole>,
     linux: LinuxStubs,
 }
@@ -124,7 +132,7 @@ pub(crate) fn build(g: &mut Gen, uses: Uses) -> Result<Rt, String> {
                 rt.linux.exit = Some(g.declare("__runx_exit", Linkage::Import, &s)?);
                 rt.exit_fn = rt.linux.exit;
             }
-            if uses.shell {
+            if uses.shell || uses.alloc {
                 let s = g.sig(&[i64t; 6], &[i64t]);
                 rt.linux.syscall = Some(g.declare("__runx_syscall", Linkage::Import, &s)?);
             }
@@ -186,6 +194,11 @@ pub(crate) fn build(g: &mut Gen, uses: Uses) -> Result<Rt, String> {
     if uses.shell && os != Os::Windows {
         rt.envp = Some(g.global(8)?);
     }
+    if uses.alloc {
+        rt.index_msg = Some(g.data(INDEX_MSG)?);
+        rt.neg_size_msg = Some(g.data(NEG_SIZE_MSG)?);
+        rt.oom_msg = Some(g.data(OOM_MSG)?);
+    }
 
     // ── write_all(fd, ptr, len)：重複寫入直到寫完或出錯 ──
     if uses.write_all() {
@@ -196,6 +209,9 @@ pub(crate) fn build(g: &mut Gen, uses: Uses) -> Result<Rt, String> {
     }
     if uses.str_eq {
         rt.str_eq = Some(define_str_eq(g)?);
+    }
+    if uses.alloc {
+        rt.alloc = Some(define_alloc(g, rt)?);
     }
     if uses.shell {
         rt.shell = Some(match os {
@@ -285,6 +301,124 @@ fn define_write_all(g: &mut Gen, rt: Rt) -> Result<FuncId, String> {
 
         b.switch_to_block(done);
         b.ins().return_(&[]);
+    })?;
+    Ok(id)
+}
+
+/// `__runx_alloc(size) -> ptr`: zero-filled memory that lives until the program
+/// ends (runX never frees; arrays grow by allocating a larger block).
+///
+/// - Windows: `HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, size)`.
+/// - Linux: a bump allocator over 1 MiB (or larger) `mmap` chunks (no libc).
+/// - macOS: `calloc(1, size)`.
+fn define_alloc(g: &mut Gen, rt: Rt) -> Result<FuncId, String> {
+    let i64t = types::I64;
+    let os = g.target.os;
+    let arch = g.target.arch;
+    let win = if os == Os::Windows {
+        Some((
+            g.import("GetProcessHeap", &[], &[i64t])?,
+            g.import("HeapAlloc", &[i64t, types::I32, i64t], &[i64t])?,
+        ))
+    } else {
+        None
+    };
+    let calloc = if os == Os::MacOs {
+        Some(g.import("calloc", &[i64t, i64t], &[i64t])?)
+    } else {
+        None
+    };
+    // Linux arena state: [next, end].
+    let arena = if os == Os::Linux {
+        Some(g.global(16)?)
+    } else {
+        None
+    };
+    let oom = g.data(OOM_MSG)?;
+    let sig = g.sig(&[i64t], &[i64t]);
+    let id = g.declare("__runx_alloc", Linkage::Local, &sig)?;
+    g.define(id, sig, |b, m| {
+        let entry = b.create_block();
+        b.append_block_params_for_function_params(entry);
+        b.switch_to_block(entry);
+        let size = b.block_params(entry)[0];
+        // Round up to 16 bytes, at least 16.
+        let s15 = b.ins().iadd_imm_s(size, 15);
+        let mask = i64c(b, -16);
+        let rounded = b.ins().band(s15, mask);
+        let min = i64c(b, 16);
+        let small = b.ins().icmp(IntCC::SignedLessThan, rounded, min);
+        let size = b.ins().select(small, min, rounded);
+        let ptr = match os {
+            Os::Windows => {
+                let (heap_f, alloc_f) = win.unwrap();
+                let heap = call(b, m, heap_f, &[]).unwrap();
+                let zero_flag = i32c(b, 8); // HEAP_ZERO_MEMORY
+                call(b, m, alloc_f, &[heap, zero_flag, size]).unwrap()
+            }
+            Os::MacOs => {
+                let one = i64c(b, 1);
+                call(b, m, calloc.unwrap(), &[one, size]).unwrap()
+            }
+            Os::Linux => {
+                let gv = m.declare_data_in_func(arena.unwrap(), b.func);
+                let st = b.ins().symbol_value(i64t, gv);
+                let next = b.ins().load(i64t, flags(), st, 0);
+                let end = b.ins().load(i64t, flags(), st, 8);
+                let after = b.ins().iadd(next, size);
+                let fits = b.ins().icmp(IntCC::UnsignedLessThanOrEqual, after, end);
+                let have = b.ins().icmp_imm_s(IntCC::NotEqual, next, 0);
+                let ok = b.ins().band(fits, have);
+                let fast = b.create_block();
+                let slow = b.create_block();
+                let done = b.create_block();
+                b.append_block_param(done, i64t);
+                b.ins().brif(ok, fast, &[], slow, &[]);
+                b.switch_to_block(fast);
+                b.ins().store(flags(), after, st, 0);
+                b.ins().jump(done, &[next.into()]);
+                b.switch_to_block(slow);
+                // New chunk: max(size, 1 MiB), anonymous private read/write mapping.
+                let mib = i64c(b, 1 << 20);
+                let big = b.ins().icmp(IntCC::SignedGreaterThan, size, mib);
+                let chunk = b.ins().select(big, size, mib);
+                let nr = i64c(b, if arch == Arch::X86_64 { 9 } else { 222 });
+                let z = i64c(b, 0);
+                let prot = i64c(b, 3);
+                let mflags = i64c(b, 0x22); // MAP_PRIVATE | MAP_ANONYMOUS
+                // `__runx_syscall` forwards five arguments; the sixth register (the
+                // offset) keeps the fifth value. Linux ignores the fd of an anonymous
+                // mapping, so passing 0 makes the offset 0 too.
+                let fd = i64c(b, 0);
+                let p = call(
+                    b,
+                    m,
+                    rt.linux.syscall.unwrap(),
+                    &[nr, z, chunk, prot, mflags, fd],
+                )
+                .unwrap();
+                // Errors are -4095..-1.
+                let bad = b.ins().icmp_imm_s(IntCC::UnsignedGreaterThan, p, -4096);
+                let zero = i64c(b, 0);
+                let p = b.ins().select(bad, zero, p);
+                let rest = b.ins().iadd(p, size);
+                let cend = b.ins().iadd(p, chunk);
+                b.ins().store(flags(), rest, st, 0);
+                b.ins().store(flags(), cend, st, 8);
+                b.ins().jump(done, &[p.into()]);
+                b.switch_to_block(done);
+                b.block_params(done)[0]
+            }
+        };
+        let fail = b.create_block();
+        let ok = b.create_block();
+        b.ins().brif(ptr, ok, &[], fail, &[]);
+        b.switch_to_block(fail);
+        rt.write_data(b, m, STDERR, oom, OOM_MSG.len());
+        let one = i32c(b, 1);
+        rt.exit(b, m, one);
+        b.switch_to_block(ok);
+        b.ins().return_(&[ptr]);
     })?;
     Ok(id)
 }
@@ -787,6 +921,7 @@ pub(crate) fn entry(g: &mut Gen, rt: Rt, main: FuncId) -> Result<(), String> {
                 call(b, m, rt.exit_fn.unwrap_or(exit_process), &[code]);
                 b.ins().return_(&[]);
             })
+            .map(|_| ())
         }
         Os::MacOs => {
             let sig = g.sig(&[i32t, i64t, i64t], &[i32t]);
@@ -799,6 +934,7 @@ pub(crate) fn entry(g: &mut Gen, rt: Rt, main: FuncId) -> Result<(), String> {
                 let code = call(b, m, main, &[envp]).unwrap();
                 b.ins().return_(&[code]);
             })
+            .map(|_| ())
         }
     }
 }

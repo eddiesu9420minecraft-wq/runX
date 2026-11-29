@@ -9,6 +9,8 @@ pub struct Span {
     pub col: u32,
     /// 標示長度（字元數），至少 1。
     pub len: u32,
+    /// Source file index (0: the file being compiled; modules get 1, 2, …).
+    pub file: u16,
 }
 
 impl Span {
@@ -17,13 +19,20 @@ impl Span {
             line,
             col,
             len: len.max(1),
+            file: 0,
         }
+    }
+
+    /// The same position in source file `file`.
+    pub fn in_file(mut self, file: u16) -> Span {
+        self.file = file;
+        self
     }
 
     /// 從 `self` 起點延伸到 `other` 終點（僅限同一行；跨行時保留起點）。
     pub fn to(self, other: Span) -> Span {
         if self.line == other.line && other.col >= self.col {
-            Span::new(self.line, self.col, other.col + other.len - self.col)
+            Span::new(self.line, self.col, other.col + other.len - self.col).in_file(self.file)
         } else {
             self
         }

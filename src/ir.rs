@@ -18,8 +18,10 @@ use std::fmt;
 
 use crate::ast::BinOp;
 use crate::stdlib::Builtin;
-use crate::typeck::{Const, Place, TExpr, TExprKind, TFunction, TStmt, TypedProgram, const_eval};
-use crate::types::Type;
+use crate::typeck::{
+    Const, ExternSym, Place, TExpr, TExprKind, TFunction, TStmt, TypedProgram, const_eval,
+};
+use crate::types::{Elem, Type};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IrType {
@@ -28,6 +30,41 @@ pub enum IrType {
     Bool,
     /// 字串：(指標, 位元組長度)。字串內容一律以 NUL 結尾（長度不含 NUL）。
     Str,
+    /// An array: a pointer to its header `{ len, cap, data }` on the heap.
+    Arr(Elem),
+    /// A struct: a pointer to its fields on the heap (index into `IrModule::structs`).
+    Struct(u32),
+}
+
+/// Layout of a struct: fields in order, each 8 bytes (a string 16).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IrStruct {
+    pub name: String,
+    pub fields: Vec<(String, IrType)>,
+}
+
+impl IrStruct {
+    /// Byte offset of each field, and the total size.
+    pub fn layout(&self) -> (Vec<i32>, i64) {
+        let mut offs = Vec::new();
+        let mut at = 0i32;
+        for (_, t) in &self.fields {
+            offs.push(at);
+            at += if *t == IrType::Str { 16 } else { 8 };
+        }
+        (offs, at as i64)
+    }
+}
+
+impl IrType {
+    /// The IR type of an array element.
+    pub fn of_elem(e: Elem) -> IrType {
+        match e {
+            Elem::Int => IrType::I64,
+            Elem::Bool => IrType::Bool,
+            Elem::Str => IrType::Str,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -134,6 +171,30 @@ pub enum Inst {
         dst: VReg,
         src: VReg,
     },
+    /// `a` followed by `b` (a new heap string).
+    StrConcat {
+        dst: VReg,
+        a: VReg,
+        b: VReg,
+    },
+    /// Byte `index` of `src` (bounds-checked).
+    StrByte {
+        dst: VReg,
+        src: VReg,
+        index: VReg,
+    },
+    /// Bytes `start..end` of `src` (bounds-checked, a new heap string).
+    StrSlice {
+        dst: VReg,
+        src: VReg,
+        start: VReg,
+        end: VReg,
+    },
+    /// Decimal text of an int (a new heap string).
+    IntToStr {
+        dst: VReg,
+        src: VReg,
+    },
     /// 呼叫第 `func` 個自訂函數
     Call {
         dst: Option<VReg>,
@@ -175,10 +236,71 @@ pub enum Inst {
         inclusive: bool,
         body: Vec<Inst>,
     },
+    /// A new struct `sid` with these field values.
+    StructNew {
+        dst: VReg,
+        sid: u32,
+        fields: Vec<VReg>,
+    },
+    FieldGet {
+        dst: VReg,
+        sid: u32,
+        base: VReg,
+        field: usize,
+    },
+    FieldSet {
+        sid: u32,
+        base: VReg,
+        field: usize,
+        value: VReg,
+    },
+    /// A new array holding `items`.
+    ArrayNew {
+        dst: VReg,
+        elem: Elem,
+        items: Vec<VReg>,
+    },
+    /// A new array of `count` copies of `value` (`count < 0` is a run-time error).
+    ArrayFill {
+        dst: VReg,
+        elem: Elem,
+        count: VReg,
+        value: VReg,
+    },
+    /// `dst = arr[index]`, bounds-checked (run-time error when out of bounds).
+    ArrayGet {
+        dst: VReg,
+        elem: Elem,
+        arr: VReg,
+        index: VReg,
+    },
+    /// `arr[index] = value`, bounds-checked.
+    ArraySet {
+        elem: Elem,
+        arr: VReg,
+        index: VReg,
+        value: VReg,
+    },
+    ArrayLen {
+        dst: VReg,
+        arr: VReg,
+    },
+    /// Append `value` (the element storage grows by doubling).
+    ArrayPush {
+        elem: Elem,
+        arr: VReg,
+        value: VReg,
+    },
     /// Leave the innermost loop.
     Break,
     /// Jump to the next iteration of the innermost loop.
     Continue,
+    /// The following instructions belong to this source position (debug builds only).
+    Line {
+        line: u32,
+        col: u32,
+        file: u16,
+    },
 }
 
 impl Inst {
@@ -270,20 +392,30 @@ pub struct IrFunction {
     pub ret: Option<IrType>,
     /// 區域槽型別；前 `params.len()` 個是參數
     pub locals: Vec<IrType>,
+    /// Source names of the locals (empty for compiler temporaries).
+    pub local_names: Vec<String>,
     pub vregs: Vec<IrType>,
     pub body: Vec<Inst>,
+    /// Source line of the declaration.
+    pub line: u32,
+    /// `extern`: a C function linked from outside (no body).
+    pub external: Option<ExternSym>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IrModule {
     /// 字串常數表（UTF-8 位元組）
     pub strings: Vec<Vec<u8>>,
+    /// Struct layouts (index = `IrType::Struct`).
+    pub structs: Vec<IrStruct>,
     /// 全域變數（已移除從未被讀取的全域變數）
     pub globals: Vec<IrGlobal>,
     /// 自訂函數（已移除未被使用的函數）
     pub functions: Vec<IrFunction>,
     /// 進入點的區域槽型別
     pub locals: Vec<IrType>,
+    /// Source names of the entry point's locals (empty for temporaries).
+    pub local_names: Vec<String>,
     /// 進入點的虛擬暫存器型別
     pub vregs: Vec<IrType>,
     /// 進入點的指令序列
@@ -308,6 +440,8 @@ fn ir_type(t: Type) -> Option<IrType> {
         Type::Bool => Some(IrType::Bool),
         Type::Str => Some(IrType::Str),
         Type::Void => None,
+        Type::Array(e) => Some(IrType::Arr(e)),
+        Type::Struct(id) => Some(IrType::Struct(id)),
     }
 }
 
@@ -448,6 +582,94 @@ impl FnLowerer<'_> {
                 });
                 dst
             }
+            TExprKind::StructNew { id, fields } => {
+                let fields: Vec<VReg> = fields.iter().map(|f| self.value(f)).collect();
+                let dst = self.vreg(IrType::Struct(*id));
+                self.emit(Inst::StructNew {
+                    dst,
+                    sid: *id,
+                    fields,
+                });
+                Some(dst)
+            }
+            TExprKind::Field { base, field } => {
+                let Type::Struct(sid) = base.ty else {
+                    unreachable!()
+                };
+                let b = self.value(base);
+                let dst = self.vreg(ir_type(e.ty).expect("fields have values"));
+                self.emit(Inst::FieldGet {
+                    dst,
+                    sid,
+                    base: b,
+                    field: *field,
+                });
+                Some(dst)
+            }
+            TExprKind::ArrayLit { elem, items } => {
+                let items: Vec<VReg> = items.iter().map(|i| self.value(i)).collect();
+                let dst = self.vreg(IrType::Arr(*elem));
+                self.emit(Inst::ArrayNew {
+                    dst,
+                    elem: *elem,
+                    items,
+                });
+                Some(dst)
+            }
+            TExprKind::Index { base, index } => {
+                let Type::Array(elem) = base.ty else {
+                    unreachable!("type checking: only arrays are indexed")
+                };
+                let arr = self.value(base);
+                let index = self.value(index);
+                let dst = self.vreg(IrType::of_elem(elem));
+                self.emit(Inst::ArrayGet {
+                    dst,
+                    elem,
+                    arr,
+                    index,
+                });
+                Some(dst)
+            }
+            TExprKind::Call {
+                builtin: b @ (Builtin::ArrayNew | Builtin::ArrayLen | Builtin::ArrayPush),
+                args,
+            } => {
+                let a0 = self.value(&args[0]);
+                match b {
+                    Builtin::ArrayNew => {
+                        let Type::Array(elem) = e.ty else {
+                            unreachable!()
+                        };
+                        let value = self.value(&args[1]);
+                        let dst = self.vreg(IrType::Arr(elem));
+                        self.emit(Inst::ArrayFill {
+                            dst,
+                            elem,
+                            count: a0,
+                            value,
+                        });
+                        Some(dst)
+                    }
+                    Builtin::ArrayLen => {
+                        let dst = self.vreg(IrType::I64);
+                        self.emit(Inst::ArrayLen { dst, arr: a0 });
+                        Some(dst)
+                    }
+                    _ => {
+                        let Type::Array(elem) = args[0].ty else {
+                            unreachable!()
+                        };
+                        let value = self.value(&args[1]);
+                        self.emit(Inst::ArrayPush {
+                            elem,
+                            arr: a0,
+                            value,
+                        });
+                        None
+                    }
+                }
+            }
             TExprKind::Call { builtin, args } => {
                 let arg = self.value(&args[0]);
                 match builtin {
@@ -477,10 +699,46 @@ impl FnLowerer<'_> {
                         self.emit(Inst::StrLen { dst, src: arg });
                         Some(dst)
                     }
+                    Builtin::StringConcat => {
+                        let b = self.value(&args[1]);
+                        let dst = self.vreg(IrType::Str);
+                        self.emit(Inst::StrConcat { dst, a: arg, b });
+                        Some(dst)
+                    }
+                    Builtin::StringByte => {
+                        let index = self.value(&args[1]);
+                        let dst = self.vreg(IrType::I64);
+                        self.emit(Inst::StrByte {
+                            dst,
+                            src: arg,
+                            index,
+                        });
+                        Some(dst)
+                    }
+                    Builtin::StringSlice => {
+                        let start = self.value(&args[1]);
+                        let end = self.value(&args[2]);
+                        let dst = self.vreg(IrType::Str);
+                        self.emit(Inst::StrSlice {
+                            dst,
+                            src: arg,
+                            start,
+                            end,
+                        });
+                        Some(dst)
+                    }
+                    Builtin::StringFromInt => {
+                        let dst = self.vreg(IrType::Str);
+                        self.emit(Inst::IntToStr { dst, src: arg });
+                        Some(dst)
+                    }
                     Builtin::Shell => {
                         let dst = self.vreg(IrType::I64);
                         self.emit(Inst::Shell { dst, cmd: arg });
                         Some(dst)
+                    }
+                    Builtin::ArrayNew | Builtin::ArrayLen | Builtin::ArrayPush => {
+                        unreachable!("array builtins are lowered above")
                     }
                 }
             }
@@ -597,6 +855,98 @@ impl FnLowerer<'_> {
             TStmt::Expr(e) => {
                 self.expr(e);
             }
+            TStmt::FieldStore {
+                object,
+                field,
+                op,
+                value,
+            } => {
+                let Type::Struct(sid) = object.ty else {
+                    unreachable!()
+                };
+                let base = self.value(object);
+                let v = self.value(value);
+                let value = match op {
+                    None => v,
+                    Some(op) => {
+                        let old = self.vreg(IrType::I64);
+                        self.emit(Inst::FieldGet {
+                            dst: old,
+                            sid,
+                            base,
+                            field: *field,
+                        });
+                        let dst = self.vreg(IrType::I64);
+                        let op = match op {
+                            BinOp::Add => IrBinOp::Add,
+                            BinOp::Sub => IrBinOp::Sub,
+                            BinOp::Mul => IrBinOp::Mul,
+                            BinOp::Div => IrBinOp::Div,
+                            _ => IrBinOp::Rem,
+                        };
+                        self.emit(Inst::Bin {
+                            dst,
+                            op,
+                            lhs: old,
+                            rhs: v,
+                        });
+                        dst
+                    }
+                };
+                self.emit(Inst::FieldSet {
+                    sid,
+                    base,
+                    field: *field,
+                    value,
+                });
+            }
+            TStmt::IndexStore {
+                array,
+                index,
+                op,
+                value,
+            } => {
+                let Type::Array(elem) = array.ty else {
+                    unreachable!()
+                };
+                let arr = self.value(array);
+                let idx = self.value(index);
+                let v = self.value(value);
+                let value = match op {
+                    None => v,
+                    Some(op) => {
+                        // xs[i] op= v: the index is evaluated once.
+                        let old = self.vreg(IrType::I64);
+                        self.emit(Inst::ArrayGet {
+                            dst: old,
+                            elem,
+                            arr,
+                            index: idx,
+                        });
+                        let dst = self.vreg(IrType::I64);
+                        let op = match op {
+                            BinOp::Add => IrBinOp::Add,
+                            BinOp::Sub => IrBinOp::Sub,
+                            BinOp::Mul => IrBinOp::Mul,
+                            BinOp::Div => IrBinOp::Div,
+                            _ => IrBinOp::Rem,
+                        };
+                        self.emit(Inst::Bin {
+                            dst,
+                            op,
+                            lhs: old,
+                            rhs: v,
+                        });
+                        dst
+                    }
+                };
+                self.emit(Inst::ArraySet {
+                    elem,
+                    arr,
+                    index: idx,
+                    value,
+                });
+            }
             TStmt::Return(value) => {
                 let src = value.as_ref().and_then(|v| self.expr(v));
                 self.emit(Inst::Ret { src });
@@ -668,8 +1018,20 @@ impl FnLowerer<'_> {
             }
             TStmt::Break => self.emit(Inst::Break),
             TStmt::Continue => self.emit(Inst::Continue),
+            TStmt::Line { line, col, file } => self.emit(Inst::Line {
+                line: *line,
+                col: *col,
+                file: *file,
+            }),
         }
     }
+}
+
+/// Source names of the locals, padded with "" for compiler temporaries.
+fn names_of(locals: &[crate::typeck::Local], total: usize) -> Vec<String> {
+    let mut names: Vec<String> = locals.iter().map(|l| l.name.clone()).collect();
+    names.resize(total, String::new());
+    names
 }
 
 fn locals_of(locals: &[crate::typeck::Local]) -> Vec<IrType> {
@@ -695,7 +1057,10 @@ fn lower_function(
     };
     l.stmts(&f.body);
     // void 函數結尾補上隱含的 return（有回傳值的函數已由型別檢查保證每條路徑都有 return）。
-    if f.ret == Type::Void && !matches!(l.body.last(), Some(Inst::Ret { .. })) {
+    if f.external.is_none()
+        && f.ret == Type::Void
+        && !matches!(l.body.last(), Some(Inst::Ret { .. }))
+    {
         l.emit(Inst::Ret { src: None });
     }
     IrFunction {
@@ -706,9 +1071,12 @@ fn lower_function(
             .map(|t| ir_type(*t).expect("parameters are never void"))
             .collect(),
         ret: ir_type(f.ret),
+        local_names: names_of(&f.locals, l.locals.len()),
         locals: l.locals,
         vregs: l.vregs,
         body: l.body,
+        line: f.line,
+        external: f.external.clone(),
     }
 }
 
@@ -813,9 +1181,22 @@ pub fn lower(p: &TypedProgram) -> IrModule {
     }
 
     IrModule {
+        structs: p
+            .structs
+            .iter()
+            .map(|s| IrStruct {
+                name: s.name.clone(),
+                fields: s
+                    .fields
+                    .iter()
+                    .map(|(n, t)| (n.clone(), ir_type(*t).expect("fields have values")))
+                    .collect(),
+            })
+            .collect(),
         strings,
         globals,
         functions,
+        local_names: names_of(&p.locals, locals.len()),
         locals,
         vregs,
         body,
@@ -834,6 +1215,10 @@ impl fmt::Display for IrType {
             IrType::I64 => "i64",
             IrType::Bool => "bool",
             IrType::Str => "str",
+            IrType::Arr(Elem::Int) => "i64[]",
+            IrType::Arr(Elem::Bool) => "bool[]",
+            IrType::Arr(Elem::Str) => "str[]",
+            IrType::Struct(_) => "struct",
         })
     }
 }
@@ -889,6 +1274,17 @@ fn fmt_body(
                 writeln!(f, "write.i64 {src}{}", if *newline { ", nl" } else { "" })?
             }
             Inst::StrLen { dst, src } => writeln!(f, "{dst}: i64 = str.len {src}")?,
+            Inst::StrConcat { dst, a, b } => writeln!(f, "{dst}: str = str.concat {a}, {b}")?,
+            Inst::StrByte { dst, src, index } => {
+                writeln!(f, "{dst}: i64 = str.byte {src}[{index}]")?
+            }
+            Inst::StrSlice {
+                dst,
+                src,
+                start,
+                end,
+            } => writeln!(f, "{dst}: str = str.slice {src}[{start}..{end}]")?,
+            Inst::IntToStr { dst, src } => writeln!(f, "{dst}: str = str.from_int {src}")?,
             Inst::Call { dst, func, args } => {
                 let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
                 let callee = &m.functions[*func].name;
@@ -942,8 +1338,55 @@ fn fmt_body(
                 fmt_body(f, m, vregs, body, depth + 1)?;
                 writeln!(f, "{pad}}}")?;
             }
+            Inst::StructNew { dst, sid, fields } => {
+                let fs: Vec<String> = fields.iter().map(|v| v.to_string()).collect();
+                writeln!(
+                    f,
+                    "{dst}: {} = new {}({})",
+                    m.structs[*sid as usize].name,
+                    m.structs[*sid as usize].name,
+                    fs.join(", ")
+                )?
+            }
+            Inst::FieldGet {
+                dst,
+                sid,
+                base,
+                field,
+            } => writeln!(
+                f,
+                "{dst}: {} = {base}.{}",
+                t(dst),
+                m.structs[*sid as usize].fields[*field].0
+            )?,
+            Inst::FieldSet {
+                sid,
+                base,
+                field,
+                value,
+            } => writeln!(
+                f,
+                "{base}.{} = {value}",
+                m.structs[*sid as usize].fields[*field].0
+            )?,
+            Inst::ArrayNew { dst, items, .. } => {
+                let items: Vec<String> = items.iter().map(|i| i.to_string()).collect();
+                writeln!(f, "{dst}: {} = array.new [{}]", t(dst), items.join(", "))?
+            }
+            Inst::ArrayFill {
+                dst, count, value, ..
+            } => writeln!(f, "{dst}: {} = array.fill {count}, {value}", t(dst))?,
+            Inst::ArrayGet {
+                dst, arr, index, ..
+            } => writeln!(f, "{dst}: {} = array.get {arr}[{index}]", t(dst))?,
+            Inst::ArraySet {
+                arr, index, value, ..
+            } => writeln!(f, "array.set {arr}[{index}], {value}")?,
+            Inst::ArrayLen { dst, arr } => writeln!(f, "{dst}: i64 = array.len {arr}")?,
+            Inst::ArrayPush { arr, value, .. } => writeln!(f, "array.push {arr}, {value}")?,
             Inst::Break => writeln!(f, "break")?,
             Inst::Continue => writeln!(f, "continue")?,
+            Inst::Line { line, col, file } => writeln!(f, "; line {line}:{col} (file {file})")?,
         }
     }
     Ok(())
@@ -970,6 +1413,17 @@ impl fmt::Display for IrModule {
                 .map(|(i, t)| format!("local.{i}: {t}"))
                 .collect();
             let ret = func.ret.map(|r| format!(" -> {r}")).unwrap_or_default();
+            if let Some(x) = &func.external {
+                writeln!(
+                    f,
+                    "extern \"{}\" fn {}({}){ret}  // symbol {}",
+                    x.library,
+                    func.name,
+                    params.join(", "),
+                    x.symbol
+                )?;
+                continue;
+            }
             writeln!(f, "fn {}({}){ret} {{", func.name, params.join(", "))?;
             for (i, t) in func.locals.iter().enumerate().skip(func.params.len()) {
                 writeln!(f, "  local.{i}: {t}")?;
