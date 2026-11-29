@@ -38,7 +38,7 @@ runxc dap        # stdin / stdout，Content-Length 格式的 DAP 訊息
 | --- | --- | --- |
 | Windows x64 | **runxc 內建引擎** | Win32 除錯 API（`CreateProcessW(DEBUG_ONLY_THIS_PROCESS \| CREATE_NO_WINDOW)`、`WaitForDebugEvent`、軟體中斷點 `int3`、單步旗標）＋系統的 `dbghelp.dll` 讀取 PDB（函數、行號表、區域變數、全域變數、型別）。程式的輸出透過管線轉成 `output` 事件，不會開啟任何主控台視窗。不需要安裝任何東西。 |
 | macOS | `lldb-dap`（Xcode，`xcrun -f lldb-dap`） | runxc 先建置，再把 DAP 訊息轉給 lldb-dap。透過 SSH 或沒有 GUI 時，系統需要開啟開發者模式（`sudo DevToolsSecurity -enable`，需要管理員；`runxc doctor` 會檢查）。 |
-| Linux | `lldb-dap`（LLVM） | 同上。`gdb --interpreter=dap` 可以用 `RUNX_DAP_BACKEND=gdb` 指定，但**目前是實驗性**：gdb 15 在 runX 的靜態執行檔上設定中斷點會失敗（`Cannot access memory`），CI 中標記為允許失敗。 |
+| Linux | `lldb-dap`（LLVM） | 同上。`gdb --interpreter=dap` 可以用 `RUNX_DAP_BACKEND=gdb` 指定，但**目前是實驗性、只在明確指定時使用**（不會自動選用）：gdb 15 在 runX 的靜態執行檔上設定中斷點會失敗（`Cannot access memory`）。CI 只在手動執行（workflow_dispatch）時跑 gdb 工作，且允許失敗。 |
 
 `RUNX_DAP_BACKEND`（`native`、`lldb-dap`、`gdb` 或 DAP 伺服器路徑）可以覆寫自動選擇；`RUNX_DAP_TRACE=1` 把內建引擎的內部動作輸出到 stderr。
 

@@ -22,7 +22,7 @@
 
 ### 已知限制
 - runX 不會釋放記憶體（陣列、結構與新字串在程式結束時才回收）。
-- gdb DAP 後端無法在 runX 的靜態執行檔上設定中斷點；請使用 lldb-dap。
+- gdb DAP 後端無法在 runX 的靜態執行檔上設定中斷點；請使用 lldb-dap。gdb 不會被自動選用，只有 `RUNX_DAP_BACKEND=gdb` 才會使用（實驗性）。
 
 ## v0.1.0-alpha — 2026-11-28
 

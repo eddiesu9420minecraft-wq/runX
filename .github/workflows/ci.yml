@@ -56,13 +56,14 @@ jobs:
   debugger-linux:
     name: debugger (linux-x64, ${{ matrix.backend }})
     runs-on: ubuntu-24.04
-    # gdb's DAP mode is experimental for runX: it fails to insert breakpoints into
-    # runX's static executables ("Cannot access memory"), see docs/debugging.md.
+    # gdb's DAP mode is experimental for runX and opt-in only: it fails to insert
+    # breakpoints into runX's static executables ("Cannot access memory"), see
+    # docs/debugging.md. It runs only when started by hand (workflow_dispatch).
     continue-on-error: ${{ matrix.backend == 'gdb' }}
     strategy:
       fail-fast: false
       matrix:
-        backend: [gdb, lldb-dap]
+        backend: ${{ github.event_name == 'workflow_dispatch' && fromJSON('["gdb","lldb-dap"]') || fromJSON('["lldb-dap"]') }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable

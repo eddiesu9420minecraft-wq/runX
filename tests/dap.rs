@@ -234,7 +234,6 @@ fn backend_found() -> bool {
     };
     found("lldb-dap")
         || found("lldb-vscode")
-        || found("gdb")
         || (cfg!(target_os = "macos")
             && Command::new("xcrun")
                 .args(["-f", "lldb-dap"])
@@ -264,7 +263,7 @@ fn has(vars: &[(String, String)], name: &str, value: &str) -> bool {
 #[test]
 fn breakpoint_stack_variables_steps_and_exit() {
     if !backend_available() {
-        eprintln!("SKIPPED: no debugger backend (lldb-dap or gdb) on this machine");
+        eprintln!("SKIPPED: no debugger backend (lldb-dap) on this machine");
         return;
     }
     let dir = project("session");

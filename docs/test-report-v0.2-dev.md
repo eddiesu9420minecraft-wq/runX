@@ -29,7 +29,7 @@ VS Code 擴充套件的 node 測試：本機 22 個（4 個 grammar 測試因本
 | test (macos-arm64) | 成功（Xcode lldb-dap 的 DAP 測試必須執行） |
 | test (macos-x64) | 成功 |
 | debugger (linux-x64, lldb-dap) | 成功（lldb-dap 18 完整工作階段） |
-| debugger (linux-x64, gdb) | **失敗**（允許失敗；gdb 15 的 DAP 無法在 runX 靜態執行檔設定中斷點：`Cannot access memory`） |
+| debugger (linux-x64, gdb) | 已從 PR 的 CI 移除（只在手動執行時跑）。先前的結果：**失敗**——gdb 15 的 DAP 無法在 runX 靜態執行檔設定中斷點：`Cannot access memory`。gdb 不再被自動選用。 |
 | VS Code extension tests | 成功 |
 | dependency audit | 成功 |
 
@@ -65,7 +65,7 @@ CYWS 提交 `8827965`，使用本分支 `c8c94f7` 的 runxc（以 `CYWS_RUNXC` �
 ## 5. 尚未完成 / 已知限制
 
 - runX 不會釋放記憶體（字串基準測試峰值約 150 MiB）。
-- gdb DAP 後端無法使用；ARM64 Windows 沒有內建除錯器；條件中斷點、修改變數、attach 尚未支援。
+- gdb DAP 後端無法使用（已隔離：不會自動選用，只能以 `RUNX_DAP_BACKEND=gdb` 明確指定）；ARM64 Windows 沒有內建除錯器；條件中斷點、修改變數、attach 尚未支援。
 - 結構不能跨模組使用；不能從外部指定模組的全域變數；陣列元素只能是基本型別。
 - Linux 的 C 互通不能使用依賴 libc 的函式（runX 程式是不依賴 libc 的靜態執行檔）。
 - 效能數據見 `docs/benchmark-v0.2.md`。

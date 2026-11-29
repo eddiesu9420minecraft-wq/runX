@@ -205,7 +205,9 @@ fn find_in_path(name: &str) -> Option<PathBuf> {
 
 /// Choose the debugger: `RUNX_DAP_BACKEND` (`native`, `lldb-dap`, `gdb`, or a path to
 /// a DAP server) overrides; otherwise native on Windows x64, else `lldb-dap`
-/// (`xcrun -f lldb-dap` on macOS, also `lldb-vscode`), else `gdb -i dap`.
+/// (`xcrun -f lldb-dap` on macOS, also `lldb-vscode`). gdb is never chosen
+/// automatically: its DAP mode cannot set breakpoints in runX executables yet, so it
+/// is only used when asked for with `RUNX_DAP_BACKEND=gdb` (experimental).
 pub fn find_backend() -> Result<Backend, String> {
     if let Ok(b) = std::env::var("RUNX_DAP_BACKEND")
         && !b.is_empty()
@@ -225,16 +227,20 @@ pub fn find_backend() -> Result<Backend, String> {
     if cfg!(all(windows, target_arch = "x86_64")) {
         return Ok(Backend::Native);
     }
-    if let Some(p) = find_lldb_dap() {
-        return Ok(Backend::Proxy(p, Vec::new()));
+    auto_backend(find_lldb_dap())
+}
+
+/// The automatic choice when `RUNX_DAP_BACKEND` is not set (Linux / macOS).
+fn auto_backend(lldb_dap: Option<PathBuf>) -> Result<Backend, String> {
+    match lldb_dap {
+        Some(p) => Ok(Backend::Proxy(p, Vec::new())),
+        None => Err(
+            "no debugger found: install lldb-dap (LLVM; on macOS it comes with Xcode). \
+             gdb can be tried with RUNX_DAP_BACKEND=gdb, but it is experimental and cannot \
+             set breakpoints in runX executables yet"
+                .into(),
+        ),
     }
-    if let Some(p) = find_in_path("gdb") {
-        return Ok(Backend::Proxy(p, vec!["--interpreter=dap".into()]));
-    }
-    Err(
-        "no debugger found: install lldb-dap (LLVM; on macOS it comes with Xcode) or gdb 14+"
-            .into(),
-    )
 }
 
 fn find_lldb_dap() -> Option<PathBuf> {
@@ -279,5 +285,26 @@ pub fn run() -> i32 {
         #[cfg(not(windows))]
         Backend::Native => unreachable!("native backend is Windows-only"),
         Backend::Proxy(p, a) => proxy::run(out, &p, &a),
+    }
+}
+
+#[cfg(test)]
+mod backend_tests {
+    use super::*;
+
+    #[test]
+    fn gdb_is_never_chosen_automatically() {
+        let e = auto_backend(None).unwrap_err();
+        assert!(
+            e.contains("lldb-dap") && e.contains("RUNX_DAP_BACKEND=gdb"),
+            "{e}"
+        );
+        assert_eq!(
+            auto_backend(Some(PathBuf::from("/usr/bin/lldb-dap"))),
+            Ok(Backend::Proxy(
+                PathBuf::from("/usr/bin/lldb-dap"),
+                Vec::new()
+            ))
+        );
     }
 }
